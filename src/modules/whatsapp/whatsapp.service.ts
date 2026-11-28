@@ -1,41 +1,21 @@
-import crypto from 'node:crypto';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
-
-type MetaGraphErrorPayload = {
-  error?: {
-    message?: string;
-    code?: number;
-    fbtrace_id?: string;
-    error_data?: { details?: string };
-  };
-};
-
-export class WhatsAppGraphApiError extends Error {
-  constructor(
-    message: string,
-    readonly upstreamStatus: number,
-    readonly metaCode?: number,
-    readonly fbtraceId?: string,
-    readonly details?: string,
-  ) {
-    super(message);
-    this.name = 'WhatsAppGraphApiError';
-  }
-}
+import { WhatsAppGraphApiClient } from './graph-api-client.js';
+import { isConfiguredWebhookTarget, parseIncomingMessage, verifyWebhookSignature } from './webhook.js';
+export { WhatsAppGraphApiError } from './graph-api-error.js';
 
 export class WhatsAppService {
   private readonly phoneNumberId = config.whatsappPhoneNumberId;
   private readonly apiToken = process.env.WHATSAPP_API_TOKEN ?? '';
+  private readonly graphApi = new WhatsAppGraphApiClient(
+    this.apiToken,
+    config.whatsappBusinessAccountId,
+  );
 
   constructor(private readonly webhookSecret = config.whatsappWebhookSecret) {}
 
   private getBusinessAccountId() {
-    if (!config.whatsappBusinessAccountId) {
-      throw new Error('WHATSAPP_BUSINESS_ACCOUNT_ID is not configured.');
-    }
-
-    return config.whatsappBusinessAccountId;
+    return this.graphApi.getBusinessAccountId();
   }
 
   private async requestGraphApi(
@@ -46,48 +26,7 @@ export class WhatsAppService {
       body?: Record<string, unknown>;
     } = {},
   ) {
-    if (!this.apiToken) {
-      throw new Error('WhatsApp Cloud API credentials are not configured.');
-    }
-
-    const url = new URL(
-      `https://graph.facebook.com/${config.whatsappApiVersion}/${path}`,
-    );
-    for (const [key, value] of Object.entries(options.query ?? {})) {
-      url.searchParams.set(key, value);
-    }
-
-    const response = await fetch(url, {
-      method: options.method ?? 'GET',
-      headers: {
-        Authorization: `Bearer ${this.apiToken}`,
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      let payload: MetaGraphErrorPayload | undefined;
-      try {
-        payload = JSON.parse(errorText) as MetaGraphErrorPayload;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) {
-          throw error;
-        }
-      }
-
-      const metaError = payload?.error;
-      throw new WhatsAppGraphApiError(
-        metaError?.message ?? 'WhatsApp Graph API request failed.',
-        response.status,
-        metaError?.code,
-        metaError?.fbtrace_id,
-        metaError?.error_data?.details,
-      );
-    }
-
-    return response.json();
+    return this.graphApi.request(path, options);
   }
 
   async getMessageTemplates(
@@ -194,25 +133,7 @@ export class WhatsAppService {
   }
 
   verifyWebhookSignature(rawBody: Buffer, signatureHeader?: string) {
-    if (!this.webhookSecret || !signatureHeader) {
-      return false;
-    }
-
-    const expected = `sha256=${crypto
-      .createHmac('sha256', this.webhookSecret)
-      .update(rawBody)
-      .digest('hex')}`;
-
-    const expectedBuffer = Buffer.from(expected, 'utf8');
-    const providedBuffer = Buffer.from(signatureHeader, 'utf8');
-    if (expectedBuffer.length !== providedBuffer.length) {
-      return false;
-    }
-
-    return crypto.timingSafeEqual(
-      expectedBuffer,
-      providedBuffer,
-    );
+    return verifyWebhookSignature(rawBody, signatureHeader, this.webhookSecret);
   }
 
   async sendTextMessage(to: string, text: string) {
@@ -327,43 +248,7 @@ export class WhatsAppService {
   }
 
   parseIncomingMessage(payload: unknown) {
-    if (!payload || typeof payload !== 'object') {
-      return null;
-    }
-
-    const entry = (payload as { entry?: Array<unknown> }).entry?.[0] as
-      | { changes?: Array<unknown> }
-      | undefined;
-    const change = entry?.changes?.[0] as { value?: unknown } | undefined;
-    const value = change?.value as
-      | { messages?: Array<unknown>; metadata?: unknown }
-      | undefined;
-    const message = value?.messages?.[0] as
-      | {
-          from?: unknown;
-          type?: unknown;
-          id?: unknown;
-          timestamp?: unknown;
-          text?: { body?: unknown };
-        }
-      | undefined;
-
-    if (
-      typeof message?.from !== 'string' ||
-      typeof message.id !== 'string' ||
-      typeof message.type !== 'string'
-    ) {
-      return null;
-    }
-
-    return {
-      from: message.from,
-      type: message.type,
-      text: typeof message.text?.body === 'string' ? message.text.body : '',
-      id: message.id,
-      timestamp: typeof message.timestamp === 'string' ? message.timestamp : null,
-      metadata: value?.metadata ?? null,
-    };
+    return parseIncomingMessage(payload);
   }
 
   isConfiguredWebhookTarget(
@@ -371,30 +256,7 @@ export class WhatsAppService {
     phoneNumberId = config.whatsappPhoneNumberId,
     businessAccountId = config.whatsappBusinessAccountId,
   ) {
-    if (
-      !phoneNumberId ||
-      !businessAccountId ||
-      !payload ||
-      typeof payload !== 'object'
-    ) {
-      return false;
-    }
-    const entries = (payload as {
-      entry?: Array<{ id?: unknown; changes?: Array<{ value?: { metadata?: unknown } }> }>;
-    }).entry;
-    return Array.isArray(entries) &&
-      entries.length > 0 &&
-      entries.every((entry) =>
-        entry.id === businessAccountId &&
-        Array.isArray(entry.changes) &&
-        entry.changes.length > 0 &&
-        entry.changes.every((change) => {
-          const metadata = change.value?.metadata;
-          return typeof metadata === 'object' &&
-            metadata !== null &&
-            'phone_number_id' in metadata &&
-            metadata.phone_number_id === phoneNumberId;
-        }),
-      );
+    return isConfiguredWebhookTarget(payload, phoneNumberId, businessAccountId);
   }
+
 }

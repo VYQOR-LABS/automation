@@ -1,0 +1,586 @@
+type TraceEvent = {
+  sequence: number;
+  stage: string;
+  status: string;
+  timestamp: string;
+  durationMs?: string | number | null;
+  input?: unknown;
+  output?: unknown;
+  error?: string | null;
+  metadata?: unknown;
+};
+
+type Execution = {
+  id: string;
+  flowId: string;
+  requestText: string;
+  status: string;
+  intent?: string | null;
+  tools: string[];
+  model?: string | null;
+  fallbackUsed: boolean;
+  finalResponse?: string | null;
+  durationMs?: string | null;
+  startedAt: string;
+  completedAt?: string | null;
+  events: TraceEvent[];
+};
+
+type DashboardConfig = {
+  environment: string;
+  app: string;
+  provider: string;
+  model: string;
+  tools: Array<{ name: string; description: string; risk: string }>;
+  integrations: Array<{ name: string; configured: boolean; detail: string }>;
+};
+
+const byId = <T extends HTMLElement>(id: string) => {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`Missing dashboard element: ${id}`);
+  return element as T;
+};
+
+const workspace = byId<HTMLDivElement>('workspace');
+const login = byId<HTMLElement>('login');
+const app = byId<HTMLElement>('app');
+const requestHistoryItems: Array<{ method: string; endpoint: string; body: string; response: string }> = [];
+let token = sessionStorage.getItem('vico-dashboard-token') ?? '';
+let currentExecution: Execution | undefined;
+let dashboardConfig: DashboardConfig | undefined;
+let activeView = 'playground';
+
+function json(value: unknown) {
+  return JSON.stringify(value, null, 2);
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  text?: string,
+  className?: string,
+) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function setStatus(id: string, message: string, error = false) {
+  const status = byId<HTMLDivElement>(id);
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+
+async function api<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(url, { ...init, headers });
+  const responseText = await response.text();
+  let payload: unknown;
+  try {
+    payload = responseText ? JSON.parse(responseText) as unknown : null;
+  } catch {
+    payload = responseText;
+  }
+  if (!response.ok) {
+    const message = typeof payload === 'object' && payload !== null && 'error' in payload
+      ? String(payload.error)
+      : `${response.status} ${response.statusText}`;
+    throw new Error(message);
+  }
+  return payload as T;
+}
+
+function showConnected(config: DashboardConfig) {
+  dashboardConfig = config;
+  login.classList.add('hidden');
+  app.classList.remove('hidden');
+  byId<HTMLSpanElement>('environment-label').textContent = `Environment ${config.environment}`;
+  byId<HTMLSpanElement>('api-status').textContent = `${config.provider} · ${config.model}`;
+  byId<HTMLSpanElement>('api-dot').classList.add('good');
+  renderView(activeView);
+}
+
+async function connect(value: string) {
+  token = value.trim();
+  dashboardConfig = await api<DashboardConfig>('/api/dashboard/config');
+  sessionStorage.setItem('vico-dashboard-token', token);
+  showConnected(dashboardConfig);
+}
+
+byId<HTMLFormElement>('login-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const input = byId<HTMLInputElement>('token');
+  void connect(input.value).catch((error: unknown) => {
+    setStatus('login-status', error instanceof Error ? error.message : 'Connection failed.', true);
+  });
+});
+
+if (token) {
+  void connect(token).catch(() => {
+    sessionStorage.removeItem('vico-dashboard-token');
+    token = '';
+  });
+}
+
+document.querySelectorAll<HTMLButtonElement>('nav [data-view]').forEach((button) => {
+  button.addEventListener('click', () => {
+    activeView = button.dataset.view ?? 'playground';
+    document.querySelectorAll('nav [data-view]').forEach((entry) => entry.classList.remove('active'));
+    button.classList.add('active');
+    renderView(activeView);
+  });
+});
+
+async function renderView(view: string) {
+  workspace.replaceChildren();
+  byId<HTMLHeadingElement>('page-title').textContent = view === 'inspector'
+    ? 'AI Inspector'
+    : view.charAt(0).toUpperCase() + view.slice(1);
+  if (view === 'playground') renderPlayground();
+  if (view === 'executions') await renderExecutions();
+  if (view === 'inspector') renderInspector(currentExecution);
+  if (view === 'integrations') renderIntegrations();
+  if (view === 'logs') await renderLogs();
+}
+
+function renderPlayground() {
+  const columns = element('div', undefined, 'grid');
+  const requestPanel = element('section', undefined, 'panel stack');
+  const responsePanel = element('section', undefined, 'panel stack');
+  const title = element('div', undefined, 'title-row');
+  title.append(element('h2', 'API Playground'));
+  title.append(element('span', 'Traced automation run', 'badge'));
+  requestPanel.append(title);
+  const methodRow = element('div', undefined, 'row');
+  const methodLabel = element('label', 'Method');
+  const method = element('select');
+  for (const option of ['POST', 'GET', 'PUT', 'PATCH', 'DELETE']) {
+    const entry = element('option', option);
+    entry.value = option;
+    method.append(entry);
+  }
+  method.value = 'POST';
+  methodLabel.append(method);
+  const endpointLabel = element('label', 'Endpoint');
+  const endpoint = element('input');
+  endpoint.value = '/api/dashboard/run';
+  endpointLabel.append(endpoint);
+  methodRow.append(methodLabel, endpointLabel);
+  requestPanel.append(methodRow);
+
+  const headersLabel = element('label', 'Request headers (JSON)');
+  const headersEditor = element('textarea');
+  headersEditor.value = '{\n  "content-type": "application/json"\n}';
+  headersEditor.setAttribute('aria-label', 'Request headers');
+  headersLabel.append(headersEditor);
+  requestPanel.append(headersLabel);
+
+  const bodyLabel = element('label', 'JSON request body');
+  const bodyEditor = element('textarea');
+  bodyEditor.value = '{\n  "message": "Find recent emails related to Austine Jefwa."\n}';
+  bodyEditor.className = 'message-editor';
+  bodyLabel.append(bodyEditor);
+  requestPanel.append(bodyLabel);
+
+  const controls = element('div', undefined, 'row');
+  const send = element('button', 'Send request', 'button primary fixed');
+  send.type = 'button';
+  const status = element('div', 'Ready', 'status');
+  status.id = 'playground-status';
+  controls.append(send, status);
+  requestPanel.append(controls);
+  const requestPreview = element('pre', '');
+  requestPreview.id = 'request-preview';
+  requestPanel.append(element('h3', 'Request sent'), requestPreview);
+
+  responsePanel.append(element('h2', 'Response'));
+  const responseMeta = element('div', 'No request sent yet', 'status');
+  responseMeta.id = 'response-meta';
+  const responseViewer = element('pre', 'The response body will appear here.');
+  responseViewer.id = 'response-viewer';
+  responsePanel.append(responseMeta, responseViewer, element('h3', 'Recent requests'));
+  const requestHistory = element('div', undefined, 'history');
+  requestHistory.id = 'request-history';
+  const liveTimeline = element('div', undefined, 'event-list');
+  liveTimeline.id = 'live-timeline';
+  responsePanel.append(requestHistory, element('h3', 'Live execution timeline'), liveTimeline);
+  columns.append(requestPanel, responsePanel);
+  workspace.append(columns);
+
+  const renderHistory = () => {
+    requestHistory.replaceChildren();
+    requestHistoryItems.slice(-8).reverse().forEach((entry) => {
+      const item = element('button', `${entry.method} ${entry.endpoint}`, 'history-item');
+      item.type = 'button';
+      item.title = 'Repeat this request';
+      item.addEventListener('click', () => {
+        method.value = entry.method;
+        endpoint.value = entry.endpoint;
+        bodyEditor.value = entry.body;
+        bodyEditor.dispatchEvent(new Event('input'));
+      });
+      requestHistory.append(item);
+    });
+  };
+  renderHistory();
+
+  send.addEventListener('click', async () => {
+    send.disabled = true;
+    setStatus('playground-status', 'Sending request…');
+    const started = performance.now();
+    let response: Response | undefined;
+    try {
+      const parsedHeaders = JSON.parse(headersEditor.value) as unknown;
+      if (typeof parsedHeaders !== 'object' || parsedHeaders === null || Array.isArray(parsedHeaders)) {
+        throw new Error('Headers must be a JSON object.');
+      }
+      const target = new URL(endpoint.value, window.location.origin);
+      if (target.origin !== window.location.origin || !target.pathname.startsWith('/api/')) {
+        throw new Error('Only same-origin /api/ endpoints can be called from this playground.');
+      }
+      const headers = new Headers(parsedHeaders as Record<string, string>);
+      if (target.pathname.startsWith('/api/dashboard/')) headers.set('Authorization', `Bearer ${token}`);
+      const body = bodyEditor.value.trim();
+      const init: RequestInit = {
+        method: method.value,
+        headers,
+        ...(method.value === 'GET' || method.value === 'HEAD' || !body ? {} : { body }),
+      };
+      const safeHeaders = Object.fromEntries([...headers.entries()].map(([key, value]) => [
+        key,
+        /authorization|token|secret|password|api[-_]?key/i.test(key) ? '[REDACTED]' : value,
+      ]));
+      requestPreview.textContent = `${method.value} ${target.pathname}${target.search}\n\n${json(safeHeaders)}\n\n${body || '(no body)'}`;
+      response = await fetch(`${target.pathname}${target.search}`, init);
+      const responseBody = await response.text();
+      let formatted = responseBody;
+      try {
+        formatted = json(JSON.parse(responseBody) as unknown);
+      } catch {
+        // Keep plain-text API responses readable.
+      }
+      responseViewer.textContent = formatted;
+      responseMeta.textContent = `${response.status} ${response.statusText} · ${Math.round(performance.now() - started)} ms`;
+      setStatus('playground-status', response.ok ? 'Request completed.' : 'Request returned an error.', !response.ok);
+      requestHistoryItems.push({
+        method: method.value,
+        endpoint: endpoint.value,
+        body: bodyEditor.value,
+        response: responseBody,
+      });
+      renderHistory();
+      if (response.ok && target.pathname === '/api/dashboard/run') {
+        const run = JSON.parse(responseBody) as { executionId?: string };
+        if (run.executionId) await followExecution(run.executionId);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Request failed.';
+      responseMeta.textContent = response ? `${response.status} ${response.statusText}` : 'Request failed';
+      responseViewer.textContent = message;
+      setStatus('playground-status', message, true);
+    } finally {
+      send.disabled = false;
+    }
+  });
+}
+
+async function followExecution(executionId: string) {
+  const status = document.getElementById('playground-status');
+  if (status) status.textContent = `Execution ${executionId} is running…`;
+  try {
+    const response = await fetch(`/api/dashboard/executions/${executionId}/events`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok || !response.body) throw new Error(`Execution stream failed (${response.status}).`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      const records = pending.split('\n\n');
+      pending = records.pop() ?? '';
+      for (const record of records) {
+        const data = record.split('\n').find((line) => line.startsWith('data: '))?.slice(6);
+        if (data) {
+          const event = JSON.parse(data) as TraceEvent;
+          if (status) status.textContent = `${event.stage}: ${event.status}`;
+          const item = element('div', undefined, 'event-item');
+          item.append(
+            element('span', event.stage, 'event-stage'),
+            element('span', event.status, `badge ${event.status}`),
+            element('span', event.durationMs === undefined ? '' : `${event.durationMs} ms`),
+          );
+          document.getElementById('live-timeline')?.append(item);
+        }
+      }
+      if (done) break;
+    }
+    currentExecution = await api<Execution>(`/api/dashboard/executions/${executionId}`);
+    const result = currentExecution.finalResponse ?? 'Execution finished without a final response.';
+    byId<HTMLPreElement>('response-viewer').textContent = result;
+    byId<HTMLDivElement>('response-meta').textContent =
+      `${currentExecution.status} · ${currentExecution.model ?? 'No model'} · ${currentExecution.durationMs ?? '—'} ms · ${executionId}`;
+    if (status) status.textContent = 'Execution complete.';
+  } catch (error) {
+    if (status) {
+      status.textContent = error instanceof Error ? error.message : 'Live updates failed.';
+      status.classList.add('error');
+    }
+  }
+}
+
+async function renderExecutions() {
+  const panel = element('section', undefined, 'panel stack');
+  const title = element('div', undefined, 'title-row');
+  title.append(element('h2', 'Execution history'));
+  const filter = element('input');
+  filter.placeholder = 'Search request, intent, model…';
+  filter.setAttribute('aria-label', filter.placeholder);
+  title.append(filter);
+  panel.append(title);
+  const filters = element('div', undefined, 'row');
+  const statusFilter = element('select');
+  const toolFilter = element('select');
+  const intentFilter = element('select');
+  const modelFilter = element('select');
+  const fallbackFilter = element('select');
+  const sinceFilter = element('input');
+  const untilFilter = element('input');
+  const addOptions = (select: HTMLSelectElement, values: Array<[string, string]>) => {
+    values.forEach(([value, label]) => {
+      const option = element('option', label);
+      option.value = value;
+      select.append(option);
+    });
+  };
+  addOptions(statusFilter, [['', 'Any status'], ['running', 'Running'], ['completed', 'Completed'], ['failed', 'Failed']]);
+  addOptions(toolFilter, [['', 'Any tool'], ...(dashboardConfig?.tools.map(({ name }) => [name, name] as [string, string]) ?? [])]);
+  addOptions(intentFilter, [['', 'Any intent'], ['gmail_search', 'Gmail'], ['calendar_lookup', 'Calendar'], ['memory_search', 'Memory'], ['general-response', 'General response']]);
+  addOptions(modelFilter, [['', 'Any model'], [dashboardConfig?.model ?? '', dashboardConfig?.model ?? 'Current model']]);
+  addOptions(fallbackFilter, [['', 'Fallback: any'], ['true', 'Fallback used'], ['false', 'No fallback']]);
+  sinceFilter.type = 'date';
+  untilFilter.type = 'date';
+  for (const [label, control] of [
+    ['Status', statusFilter],
+    ['Tool', toolFilter],
+    ['Intent', intentFilter],
+    ['Model', modelFilter],
+    ['Fallback', fallbackFilter],
+    ['From date', sinceFilter],
+    ['To date', untilFilter],
+  ] as Array<[string, HTMLElement]>) {
+    const field = element('label', label);
+    field.append(control);
+    filters.append(field);
+  }
+  panel.append(filters);
+  const status = element('div', 'Loading executions…', 'status');
+  panel.append(status);
+  const list = element('div', '','history');
+  panel.append(list);
+  const pagination = element('div', undefined, 'row');
+  const previous = element('button', 'Previous page', 'button fixed');
+  const next = element('button', 'Next page', 'button fixed');
+  previous.type = 'button';
+  next.type = 'button';
+  pagination.append(previous, next);
+  panel.append(pagination);
+  workspace.append(panel);
+  let page = 1;
+  const load = async () => {
+    list.replaceChildren();
+    try {
+      const params = new URLSearchParams({ page: String(page), pageSize: '25' });
+      if (filter.value) params.set('q', filter.value);
+      if (statusFilter.value) params.set('status', statusFilter.value);
+      if (toolFilter.value) params.set('tool', toolFilter.value);
+      if (intentFilter.value) params.set('intent', intentFilter.value);
+      if (modelFilter.value) params.set('model', modelFilter.value);
+      if (fallbackFilter.value) params.set('fallbackUsed', fallbackFilter.value);
+      if (sinceFilter.value) params.set('since', `${sinceFilter.value}T00:00:00.000Z`);
+      if (untilFilter.value) params.set('until', `${untilFilter.value}T23:59:59.999Z`);
+      const result = await api<{ executions: Execution[] }>(`/api/dashboard/executions?${params}`);
+      status.textContent = `${result.executions.length} execution${result.executions.length === 1 ? '' : 's'} on this page`;
+      previous.disabled = page <= 1;
+      next.disabled = result.executions.length < 25;
+      result.executions.forEach((execution) => {
+        const row = element('button', undefined, 'execution-row');
+        row.append(
+          element('span', execution.requestText),
+          element('span', execution.status, `badge ${execution.status}`),
+          element('span', execution.tools.join(', ') || execution.intent || '—'),
+          element('span', new Date(execution.startedAt).toLocaleString()),
+        );
+        row.type = 'button';
+        row.addEventListener('click', () => {
+          void api<Execution>(`/api/dashboard/executions/${execution.id}`).then((detail) => {
+            currentExecution = detail;
+            activeView = 'inspector';
+            document.querySelectorAll('nav [data-view]').forEach((entry) => entry.classList.remove('active'));
+            document.querySelector('nav [data-view="inspector"]')?.classList.add('active');
+            renderInspector(detail);
+          }).catch((error: unknown) => {
+            status.textContent = error instanceof Error ? error.message : 'Could not load execution.';
+            status.classList.add('error');
+          });
+        });
+        list.append(row);
+      });
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : 'Could not load executions.';
+      status.classList.add('error');
+    }
+  };
+  let debounce: number | undefined;
+  filter.addEventListener('input', () => {
+    window.clearTimeout(debounce);
+    debounce = window.setTimeout(() => void load(), 250);
+  });
+  [statusFilter, toolFilter, intentFilter, modelFilter, fallbackFilter, sinceFilter, untilFilter].forEach((control) => {
+    control.addEventListener('change', () => {
+      page = 1;
+      void load();
+    });
+  });
+  previous.addEventListener('click', () => {
+    if (page > 1) {
+      page -= 1;
+      void load();
+    }
+  });
+  next.addEventListener('click', () => {
+    page += 1;
+    void load();
+  });
+  await load();
+}
+
+function traceEvents(execution?: Execution) {
+  return execution?.events ?? [];
+}
+
+function renderInspector(execution?: Execution) {
+  workspace.replaceChildren();
+  byId<HTMLHeadingElement>('page-title').textContent = 'AI Inspector';
+  const panel = element('section', undefined, 'panel');
+  const title = element('div', undefined, 'title-row');
+  title.append(element('h2', execution?.requestText ?? 'Select an execution'));
+  if (execution) title.append(element('span', execution.status, `badge ${execution.status}`));
+  panel.append(title);
+  if (!execution) {
+    panel.append(element('p', 'Choose an execution from history, or run a request in Playground.'));
+    workspace.append(panel);
+    return;
+  }
+  const tabs = [
+    'Original request',
+    'System instructions',
+    'Context',
+    'Model input',
+    'Model output',
+    'Final response',
+    'Fallback information',
+    'Timeline',
+  ];
+  const tabRow = element('div', undefined, 'tab-row');
+  const content = element('pre');
+  const details = execution.events ?? [];
+  const modelInputs = details.filter((event) => event.stage === 'model_input');
+  const modelOutputs = details.filter((event) => event.stage === 'model_output');
+  const systemMessages = modelInputs.flatMap((event) => {
+    const input = event.input as { messages?: Array<{ role?: string; content?: string }>; input?: Array<{ role?: string; content?: string }> } | undefined;
+    const messages = input?.messages ?? input?.input ?? [];
+    return messages.filter((message) => message.role === 'system').map((message) => message.content ?? '');
+  });
+  const values = new Map<string, unknown>([
+    ['Original request', { request: execution.requestText, startedAt: execution.startedAt, flowId: execution.flowId }],
+    ['System instructions', systemMessages],
+    ['Context', details.filter((event) => ['memory_search', 'context_construction', 'intent_entity_extraction'].includes(event.stage))],
+    ['Model input', modelInputs],
+    ['Model output', modelOutputs],
+    ['Final response', { response: execution.finalResponse, status: execution.status, providerModel: execution.model }],
+    ['Fallback information', {
+      used: execution.fallbackUsed,
+      selectedModelOrFallback: execution.model,
+      relatedEvents: details.filter((event) => event.stage === 'model_execution'),
+    }],
+    ['Timeline', details],
+  ]);
+  const showTab = (name: string) => {
+    tabRow.querySelectorAll('button').forEach((button) => button.classList.toggle('active', button.textContent === name));
+    content.textContent = json(values.get(name));
+  };
+  tabs.forEach((name, index) => {
+    const button = element('button', name, `tab${index === 0 ? ' active' : ''}`);
+    button.type = 'button';
+    button.addEventListener('click', () => showTab(name));
+    tabRow.append(button);
+  });
+  panel.append(tabRow, content);
+  workspace.append(panel);
+  showTab(tabs[0]!);
+}
+
+function renderIntegrations() {
+  const panel = element('section', undefined, 'panel stack');
+  panel.append(element('h2', 'Integrations'));
+  panel.append(element('p', 'Connection indicators show safe configuration presence only; the dashboard does not probe Gmail or Calendar or display credentials.'));
+  const list = element('div', undefined, 'integration-list');
+  (dashboardConfig?.integrations ?? []).forEach((integration) => {
+    const row = element('div', undefined, 'integration');
+    const description = element('div');
+    description.append(element('strong', integration.name), element('div', integration.detail, 'muted'));
+    row.append(description, element('span', integration.configured ? 'Configured' : 'Not configured', `badge ${integration.configured ? 'completed' : ''}`));
+    list.append(row);
+  });
+  panel.append(list, element('h3', 'Registered tools'));
+  const tools = element('div', undefined, 'integration-list');
+  (dashboardConfig?.tools ?? []).forEach((tool) => {
+    const row = element('div', undefined, 'integration');
+    row.append(element('strong', tool.name), element('span', tool.risk, 'badge'));
+    tools.append(row);
+  });
+  panel.append(tools);
+  workspace.append(panel);
+}
+
+async function renderLogs() {
+  const panel = element('section', undefined, 'panel stack');
+  panel.append(element('h2', 'Execution events'));
+  const status = element('div', 'Loading event log…', 'status');
+  const list = element('div', undefined, 'event-list');
+  panel.append(status, list);
+  workspace.append(panel);
+  try {
+    const result = await api<{ executions: Execution[] }>('/api/dashboard/executions?pageSize=25');
+    const traces = await Promise.all(result.executions.map(async (execution) =>
+      api<Execution>(`/api/dashboard/executions/${execution.id}`)));
+    const events = traces.flatMap((trace) => trace.events.map((event) => ({ ...event, requestText: trace.requestText })))
+      .sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
+    status.textContent = `${events.length} events from the latest ${traces.length} executions`;
+    events.forEach((event) => {
+      const row = element('div', undefined, 'event-item');
+      row.append(
+        element('span', event.stage, 'event-stage'),
+        element('span', event.status, `badge ${event.status}`),
+        element('span', `${event.requestText} · ${new Date(event.timestamp).toLocaleString()}`),
+      );
+      list.append(row);
+    });
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : 'Could not load event logs.';
+    status.classList.add('error');
+  }
+}
+
+void fetch('/health')
+  .then((response) => {
+    if (!response.ok) throw new Error('API unavailable');
+    byId<HTMLSpanElement>('api-status').textContent = 'API online';
+    byId<HTMLSpanElement>('api-dot').classList.add('good');
+  })
+  .catch(() => {
+    byId<HTMLSpanElement>('api-status').textContent = 'API unavailable';
+  });

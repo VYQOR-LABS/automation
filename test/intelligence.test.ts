@@ -49,6 +49,38 @@ test('recognizes Gmail spelling variations and payment search terms', () => {
   assert.ok(result.searchTerms.includes('payment'));
 });
 
+test('extracts a requested person for message-content search without relying on sender identity', () => {
+  const result = intelligence.understand('Did Austine Jefwa send me anything recently?');
+  assert.equal(result.intent, 'gmail_search');
+  assert.equal(result.requestedPerson, 'austine jefwa');
+  assert.ok(result.searchTerms.includes('austine'));
+  assert.ok(result.searchTerms.includes('jefwa'));
+});
+
+test('extracts a person from a related-to request and separates relevance strength', () => {
+  const decision = intelligence.understand('Find recent emails related to Austine Jefwa');
+  assert.equal(decision.requestedPerson, 'austine jefwa');
+  const matches = intelligence.rankGmailResults([
+    { from: 'Austine Jefwa <austine@example.test>', subject: 'Project update' },
+    interpretGmailMessage({
+      from: 'Google Sheets <noreply@example.test>',
+      body: 'Austine Jefwa (austine@example.test) has invited you to edit a sheet.',
+    }),
+    interpretGmailMessage({
+      from: 'LinkedIn <updates@example.test>',
+      body: 'Austine Jefwa posted a post about PayAssure.',
+    }),
+    { from: 'Newsletter <news@example.test>', body: 'Austine attended the event.' },
+  ], decision);
+
+  assert.deepEqual(matches.map(({ relevance }) => relevance), [
+    'direct_match',
+    'strong_contextual_match',
+    'strong_contextual_match',
+    'weak_mention',
+  ]);
+});
+
 test('keeps an ambiguous next-week request advisory instead of forcing Calendar', () => {
   const result = intelligence.understand('What do I have next week?');
   assert.equal(result.intent, 'direct_conversation');
@@ -92,4 +124,90 @@ test('ranks explicitly urgent Gmail messages above otherwise equivalent messages
 
   assert.equal(matches[0].value, urgent);
   assert.ok(matches[0].evidence.includes('explicitly urgent'));
+});
+
+test('ranks a strong contextual human-initiator match above unrelated service messages', () => {
+  const decision = intelligence.understand('Did Austine Jefwa send me anything recently?');
+  const indirect = interpretGmailMessage({
+    from: 'Google Drive <drive-shares-noreply@google.com>',
+    subject: 'A spreadsheet was shared with you',
+    body: 'Austine Jefwa (austinejefwa09@gmail.com) has invited you to edit the following spreadsheet.',
+  });
+  const unrelated = interpretGmailMessage({
+    from: 'GitHub <notifications@github.com>',
+    subject: 'Workflow completed',
+    body: 'The build completed successfully.',
+  });
+  const matches = intelligence.rankGmailResults([unrelated, indirect], decision);
+
+  assert.equal(matches[0]?.value, indirect);
+  assert.equal(matches[0]?.relevance, 'strong_contextual_match');
+  assert.ok(matches[0]?.evidence.includes(
+    'message metadata identifies the requested person as the human initiator',
+  ));
+  assert.equal(matches[1]?.relevance, 'unrelated');
+});
+
+test('interprets a human who initiated a GitHub workflow notification', () => {
+  const message = interpretGmailMessage({
+    from: 'GitHub <notifications@github.com>',
+    subject: 'Workflow run requested',
+    body: 'A workflow run was requested by Austine Jefwa.',
+  });
+
+  test('identifies the author of a LinkedIn post without changing the notification sender', () => {
+    const message = interpretGmailMessage({
+      from: 'LinkedIn <updates-noreply@linkedin.com>',
+      subject: 'Dojah recently posted',
+      body: 'Austine Jefwa Katsinye shared a post: I made a 99-second pitch for PayAssure.',
+    });
+
+    assert.equal(message.from, 'LinkedIn <updates-noreply@linkedin.com>');
+    assert.equal(message.interpretation.humanInitiator?.name, 'Austine Jefwa Katsinye');
+    assert.match(message.interpretation.humanInitiator?.evidence ?? '', /shared a post/);
+  });
+
+  assert.equal(message.interpretation.humanInitiator?.name, 'Austine Jefwa');
+  assert.equal(message.interpretation.humanInitiator?.confidence, 'high');
+});
+
+test('uses Gmail internalDate for Nairobi time and bounds cleaned HTML bodies', () => {
+  const message = interpretGmailMessage({
+    internalDate: '1795200000000',
+    date: 'Fri, 20 Nov 2026 10:00:00 +0000',
+    body: `<html><body><p>Austine Jefwa shared a file.</p><script>hidden secret</script>${' useful'.repeat(800)}</body></html>`,
+  });
+
+  assert.equal(message.receivedAt?.iso, new Date(1795200000000).toISOString());
+  assert.equal(message.receivedAt?.timeZone, 'Africa/Nairobi');
+  assert.equal(
+    message.receivedAt?.local,
+    new Intl.DateTimeFormat('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Africa/Nairobi',
+      timeZoneName: 'short',
+    }).format(new Date(1795200000000)),
+  );
+  assert.equal(message.bodyTruncated, true);
+  assert.ok((message.body?.length ?? 0) <= 3_500);
+  assert.equal(message.body?.includes('hidden secret'), false);
+});
+
+test('bounds extracted Gmail evidence before it reaches model context', () => {
+  const message = interpretGmailMessage({
+    body: `${'Urgent meeting. Please confirm your attendance. '.repeat(100)}`,
+  });
+  const evidence = [
+    ...message.interpretation.eventEvidence,
+    ...message.interpretation.actionEvidence,
+    ...message.interpretation.responseEvidence,
+    ...message.interpretation.urgencyEvidence,
+  ];
+
+  assert.ok(evidence.length <= 8);
+  assert.ok(evidence.every((sentence) => sentence.length <= 160));
 });

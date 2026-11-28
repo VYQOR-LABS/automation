@@ -114,6 +114,7 @@ export const config = {
   googleRedirectUri,
   googleTokenEncryptionKey: process.env.GOOGLE_TOKEN_ENCRYPTION_KEY ?? '',
   jwtSecret: process.env.JWT_SECRET ?? 'development-secret',
+  dashboardToken: process.env.VICO_DASHBOARD_TOKEN ?? '',
   features: {
     memoryEnabled: (process.env.FEATURE_MEMORY_ENABLED ?? 'true') === 'true',
     approvalsEnabled: (process.env.FEATURE_APPROVALS_ENABLED ?? 'true') === 'true',

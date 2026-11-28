@@ -4,24 +4,26 @@ import { config } from '../../config.js';
 import { ApprovalService } from '../tools/approval.service.js';
 import { logGoogleApiRequest } from './google-api-logger.js';
 import { GoogleAuthService } from './google.service.js';
+import { getCalendarLookupTimeRange } from './calendar/time-range.js';
+import type { CalendarLookupOptions } from './calendar/time-range.js';
 
-export type CalendarLookupPeriod = 'today' | 'tomorrow' | 'this_week' | 'upcoming';
-
-export type CalendarLookupOptions = {
-  period?: CalendarLookupPeriod;
-  timeZone?: string;
-  now?: Date;
-  q?: string;
-};
+export { getCalendarLookupTimeRange } from './calendar/time-range.js';
+export type { CalendarLookupOptions, CalendarLookupPeriod } from './calendar/time-range.js';
 
 type CalendarEventResult = {
   id: string;
+  recurringEventId?: string;
+  originalStartTime?: string;
+  recurrence?: string[];
   summary?: string;
   description?: string;
   start?: string;
   end?: string;
   location?: string;
   status?: string;
+  organizer?: string;
+  attendeeCount?: number;
+  myResponseStatus?: string;
 };
 
 type CalendarListResponse = {
@@ -35,97 +37,6 @@ type CalendarListResponse = {
 type CalendarListRequest = (
   params: calendar_v3.Params$Resource$Events$List,
 ) => Promise<CalendarListResponse>;
-
-function getZonedDateParts(date: Date, timeZone: string) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-
-  return Object.fromEntries(
-    parts.map(({ type, value }) => [type, Number(value)]),
-  ) as {
-    year: number;
-    month: number;
-    day: number;
-    hour: number;
-    minute: number;
-    second: number;
-  };
-}
-
-function addCalendarDays(
-  date: { year: number; month: number; day: number },
-  days: number,
-) {
-  const value = new Date(Date.UTC(date.year, date.month - 1, date.day + days));
-  return {
-    year: value.getUTCFullYear(),
-    month: value.getUTCMonth() + 1,
-    day: value.getUTCDate(),
-  };
-}
-
-function zonedMidnight(
-  date: { year: number; month: number; day: number },
-  timeZone: string,
-) {
-  const target = Date.UTC(date.year, date.month - 1, date.day);
-  let timestamp = target;
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const local = getZonedDateParts(new Date(timestamp), timeZone);
-    const represented = Date.UTC(
-      local.year,
-      local.month - 1,
-      local.day,
-      local.hour,
-      local.minute,
-      local.second,
-    );
-    timestamp += target - represented;
-  }
-
-  return new Date(timestamp).toISOString();
-}
-
-export function getCalendarLookupTimeRange(
-  { period = 'upcoming', timeZone = 'Africa/Nairobi', now = new Date() }: CalendarLookupOptions = {},
-) {
-  if (!Number.isFinite(now.getTime())) {
-    throw new Error('Calendar lookup time must be a valid date.');
-  }
-
-  const today = getZonedDateParts(now, timeZone);
-  if (period === 'upcoming') {
-    return { timeMin: now.toISOString() };
-  }
-
-  let firstDay: { year: number; month: number; day: number };
-  let dayCount: number;
-  if (period === 'today') {
-    firstDay = today;
-    dayCount = 1;
-  } else if (period === 'tomorrow') {
-    firstDay = addCalendarDays(today, 1);
-    dayCount = 1;
-  } else {
-    const weekday = new Date(Date.UTC(today.year, today.month - 1, today.day)).getUTCDay();
-    firstDay = addCalendarDays(today, (weekday + 6) % 7 * -1);
-    dayCount = 7;
-  }
-
-  return {
-    timeMin: zonedMidnight(firstDay, timeZone),
-    timeMax: zonedMidnight(addCalendarDays(firstDay, dayCount), timeZone),
-  };
-}
 
 export class CalendarService {
   constructor(
@@ -284,6 +195,7 @@ export class CalendarService {
         if (!event.id) {
           continue;
         }
+        const selfAttendee = event.attendees?.find((attendee) => attendee.self);
         events.push({
           id: event.id,
           ...(event.summary ? { summary: event.summary } : {}),
@@ -296,6 +208,18 @@ export class CalendarService {
             : {}),
           ...(event.location ? { location: event.location } : {}),
           ...(event.status ? { status: event.status } : {}),
+          ...(event.recurringEventId ? { recurringEventId: event.recurringEventId } : {}),
+          ...(event.originalStartTime?.dateTime || event.originalStartTime?.date
+            ? { originalStartTime: event.originalStartTime.dateTime ?? event.originalStartTime.date! }
+            : {}),
+          ...(event.recurrence ? { recurrence: event.recurrence } : {}),
+          ...(event.organizer?.displayName
+            ? { organizer: event.organizer.displayName }
+            : {}),
+          ...(event.attendees ? { attendeeCount: event.attendees.length } : {}),
+          ...(selfAttendee?.responseStatus
+            ? { myResponseStatus: selfAttendee.responseStatus }
+            : {}),
         });
       }
 

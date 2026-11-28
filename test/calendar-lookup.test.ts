@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildApp } from '../src/app.js';
+import { registerAppTools } from '../src/app/register-tools.js';
 import {
   CalendarService,
   getCalendarLookupTimeRange,
@@ -40,15 +41,7 @@ test('Google API request URL is extracted from upstream errors', () => {
 function createCalendarService(
   lookup: (params: calendar_v3.Params$Resource$Events$List) => Promise<{
     data: {
-      items?: Array<{
-        id?: string | null;
-        summary?: string | null;
-        description?: string | null;
-        start?: { date?: string | null; dateTime?: string | null } | null;
-        end?: { date?: string | null; dateTime?: string | null } | null;
-        location?: string | null;
-        status?: string | null;
-      }> | null;
+      items?: calendar_v3.Schema$Event[] | null;
       nextPageToken?: string | null;
     };
     status?: number;
@@ -91,6 +84,11 @@ test('Calendar lookup requests events from the selected period and paginates res
           end: { dateTime: '2026-11-20T16:00:00+03:00' },
           location: 'Nairobi',
           status: 'confirmed',
+          organizer: { displayName: 'Project Lead' },
+          attendees: [
+            { email: 'private@example.test', self: true, responseStatus: 'needsAction' },
+            { email: 'attendee@example.test' },
+          ],
         }],
       },
     };
@@ -121,6 +119,9 @@ test('Calendar lookup requests events from the selected period and paginates res
       end: '2026-11-20T16:00:00+03:00',
       location: 'Nairobi',
       status: 'confirmed',
+      organizer: 'Project Lead',
+      attendeeCount: 2,
+      myResponseStatus: 'needsAction',
     },
     {
       id: 'event-2',
@@ -142,6 +143,396 @@ test('Calendar lookup returns an actual empty list when Google returns no events
     await service.listEvents({ period: 'upcoming' }),
     [],
   );
+});
+
+test('calendar tool treats empty optional planner arguments as omitted', async () => {
+  const requests: calendar_v3.Params$Resource$Events$List[] = [];
+  const service = createCalendarService(async (params) => {
+    requests.push(params);
+    return { status: 200, data: { items: [] } };
+  });
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+  const validated = tools.validateInput('calendar_lookup', {
+    period: 'today',
+    timeZone: '',
+    q: '',
+  });
+
+  assert.deepEqual(validated, {
+    period: 'today',
+    timeZone: undefined,
+    q: undefined,
+  });
+  assert.throws(() => tools.validateInput('calendar_lookup', { startDate: '2026-02-30' }));
+  assert.throws(() => tools.validateInput('calendar_lookup', { timeZone: 'Invalid/Zone' }));
+  const result = await tools.execute('calendar_lookup', {
+    ...validated,
+    message: 'What is on my calendar today?',
+  });
+
+  assert.deepEqual(result, {
+    success: true,
+    tool: 'calendar_lookup',
+    data: {
+      query: { period: 'today', timeZone: 'Africa/Nairobi' },
+      events: [],
+      rankedMatches: [],
+    },
+  });
+  assert.equal(requests[0]?.timeZone, 'Africa/Nairobi');
+  assert.equal('q' in (requests[0] ?? {}), false);
+});
+
+test('calendar tool applies explicit inclusive dates without turning generic words into Google q', async () => {
+  const requests: calendar_v3.Params$Resource$Events$List[] = [];
+  const service = createCalendarService(async (params) => {
+    requests.push(params);
+    return { data: { items: [] } };
+  });
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+  const result = await tools.execute('calendar_lookup', {
+    startDate: '2026-11-20',
+    endDate: '2026-11-21',
+    message: 'What meetings do I have on November 20 and 21?',
+  }) as { data: { query: Record<string, unknown> } };
+
+  assert.equal(requests[0]?.timeMin, '2026-11-19T21:00:00.000Z');
+  assert.equal(requests[0]?.timeMax, '2026-11-21T21:00:00.000Z');
+  assert.equal('q' in (requests[0] ?? {}), false);
+  assert.deepEqual(result.data.query, {
+    period: 'upcoming',
+    timeZone: 'Africa/Nairobi',
+    startDate: '2026-11-20',
+    endDate: '2026-11-21',
+  });
+});
+
+test('calendar tool returns interpreted attendee and event metadata without attendee emails', async () => {
+  const service = createCalendarService(async () => ({
+    data: {
+      items: [{
+        id: 'event-1',
+        summary: 'Design review',
+        start: { date: '2026-11-20' },
+        end: { date: '2026-11-21' },
+        status: 'confirmed',
+        organizer: { displayName: 'Project Lead', email: 'organizer@example.test' },
+        attendees: [
+          { email: 'private@example.test', self: true, responseStatus: 'needsAction' },
+        ],
+      }],
+    },
+  }));
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+  const result = await tools.execute('calendar_lookup', {
+    period: 'today',
+    message: 'What is on my calendar today?',
+  }) as {
+    data: {
+      events: Array<{
+        organizer?: string;
+        attendeeCount?: number;
+        interpretation: {
+          allDay: boolean;
+          cancelled: boolean;
+          responseRequired: boolean;
+          responseStatus: string | null;
+        };
+      }>;
+    };
+  };
+  assert.deepEqual(result.data.events[0], {
+    id: 'event-1',
+    summary: 'Design review',
+    start: '2026-11-20',
+    end: '2026-11-21',
+    status: 'confirmed',
+    organizer: 'Project Lead',
+    attendeeCount: 1,
+    myResponseStatus: 'needsAction',
+    interpretation: {
+      allDay: true,
+      cancelled: false,
+      responseRequired: true,
+      responseStatus: 'needsAction',
+      recurring: false,
+    },
+  });
+  assert.equal(JSON.stringify(result).includes('private@example.test'), false);
+});
+
+test('upcoming calendar results keep the next recurring instance and preserve recurrence identity', async () => {
+  const service = createCalendarService(async () => ({
+    data: {
+      items: [{
+        id: 'birthday-2027',
+        recurringEventId: 'birthday-series',
+        originalStartTime: { dateTime: '2027-06-12T10:30:00+03:00' },
+        summary: "Maryam's birthday",
+        start: { dateTime: '2027-06-12T10:30:00+03:00' },
+        end: { dateTime: '2027-06-12T11:30:00+03:00' },
+        status: 'confirmed',
+      }, {
+        id: 'birthday-2028',
+        recurringEventId: 'birthday-series',
+        originalStartTime: { dateTime: '2028-06-12T10:30:00+03:00' },
+        summary: "Maryam's birthday",
+        start: { dateTime: '2028-06-12T10:30:00+03:00' },
+        end: { dateTime: '2028-06-12T11:30:00+03:00' },
+        status: 'confirmed',
+      }, {
+        id: 'review',
+        summary: 'Project review',
+        start: { dateTime: '2027-06-13T09:00:00+03:00' },
+        end: { dateTime: '2027-06-13T10:00:00+03:00' },
+        status: 'confirmed',
+      }],
+    },
+  }));
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+
+  const result = await tools.execute('calendar_lookup', {
+    period: 'upcoming',
+    timeZone: 'Africa/Nairobi',
+    message: 'What events are coming up?',
+  }) as {
+    data: {
+      events: Array<{
+        id: string;
+        recurringEventId?: string;
+        originalStartTime?: string;
+        interpretation: { recurring: boolean };
+      }>;
+    };
+  };
+
+  assert.deepEqual(result.data.events.map(({ id }) => id), ['birthday-2027', 'review']);
+  assert.equal(result.data.events[0]?.recurringEventId, 'birthday-series');
+  assert.equal(result.data.events[0]?.originalStartTime, '2027-06-12T10:30:00+03:00');
+  assert.equal(result.data.events[0]?.interpretation.recurring, true);
+  assert.equal(result.data.events[1]?.interpretation.recurring, false);
+});
+
+test('calendar specific date ranges keep every matching recurring occurrence', async () => {
+  const service = createCalendarService(async () => ({
+    data: {
+      items: [{
+        id: 'birthday-2027',
+        recurringEventId: 'birthday-series',
+        summary: "Maryam's birthday",
+        start: { dateTime: '2027-06-12T10:30:00+03:00' },
+        end: { dateTime: '2027-06-12T11:30:00+03:00' },
+      }, {
+        id: 'birthday-2028',
+        recurringEventId: 'birthday-series',
+        summary: "Maryam's birthday",
+        start: { dateTime: '2028-06-12T10:30:00+03:00' },
+        end: { dateTime: '2028-06-12T11:30:00+03:00' },
+      }],
+    },
+  }));
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+
+  const result = await tools.execute('calendar_lookup', {
+    startDate: '2027-06-12',
+    endDate: '2028-06-12',
+    timeZone: 'Africa/Nairobi',
+    message: 'Show the events in this date range.',
+  }) as { data: { events: Array<{ recurringEventId?: string }> } };
+
+  assert.equal(result.data.events.length, 2);
+  assert.deepEqual(result.data.events.map(({ recurringEventId }) => recurringEventId), [
+    'birthday-series',
+    'birthday-series',
+  ]);
+});
+
+test('registered Gmail lookup validates arguments and keeps successful empty results', async () => {
+  const calendar = createCalendarService(async () => ({
+    status: 200,
+    data: { items: [] },
+  }));
+  const queries: Array<{ query: string; maxResults: number }> = [];
+  const tools = registerAppTools(calendar, {
+    listMessages: async (query, maxResults) => {
+      queries.push({ query, maxResults });
+      return [];
+    },
+    getMessage: async () => {
+      assert.fail('No message should be retrieved for an empty search.');
+    },
+  });
+
+  assert.throws(() => tools.validateInput('gmail_search', { query: 42 }));
+  assert.throws(() => tools.validateInput('gmail_search', { maxResults: 11 }));
+  const validated = tools.validateInput('gmail_search', {
+    query: 'in:inbox today',
+    maxResults: 3,
+    requiresFullContent: true,
+  });
+  const result = await tools.execute('gmail_search', {
+    ...validated,
+    message: 'What is on my email today?',
+    flowId: 'flow-1',
+  }) as {
+    success: boolean;
+    tool: string;
+    data: { messages: unknown[]; retrieval: { messageCount: number } };
+  };
+
+  assert.deepEqual(queries, [{ query: 'in:inbox today', maxResults: 3 }]);
+  assert.equal(result.success, true);
+  assert.equal(result.tool, 'gmail_search');
+  assert.deepEqual(result.data.messages, []);
+  assert.equal(result.data.retrieval.messageCount, 0);
+});
+
+test('Gmail search preserves successfully retrieved messages when some full-message fetches fail', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const tools = registerAppTools(calendar, {
+    listMessages: async () => [{ id: 'message-1' }, { id: 'message-2' }],
+    getMessage: async (id) => {
+      if (id === 'message-2') throw new Error('Private Gmail retrieval diagnostic.');
+      return {
+        id,
+        from: 'sender@example.test',
+        subject: 'Available message',
+        snippet: 'Retrieved successfully.',
+        body: 'Retrieved successfully.',
+      };
+    },
+  });
+  const result = await tools.execute('gmail_search', {
+    query: 'from:sender@example.test',
+    message: 'Find recent email from this sender',
+  }) as {
+    success: boolean;
+    data: {
+      messages: Array<{ subject: string }>;
+      retrieval: { messageCount: number; failedMessageCount: number; partial: boolean };
+    };
+  };
+
+  assert.equal(result.success, true);
+  assert.equal(result.data.messages.length, 1);
+  assert.equal(result.data.messages[0]?.subject, 'Available message');
+  assert.deepEqual(result.data.retrieval, {
+    queryCount: 1,
+    searchQueries: ['from:sender@example.test'],
+    searchTerms: [],
+    failedQueryCount: 0,
+    candidateCount: 2,
+    messageCount: 1,
+    fullBodyCount: 1,
+    failedMessageCount: 1,
+    partial: true,
+    durationMs: result.data.retrieval.durationMs,
+    interpretationDurationMs: result.data.retrieval.interpretationDurationMs,
+  });
+  assert.equal(JSON.stringify(result).includes('Private Gmail retrieval diagnostic'), false);
+});
+
+test('Gmail lookup searches a named initiator, deduplicates threads, and returns bounded context', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const queries: string[] = [];
+  const tools = registerAppTools(calendar, {
+    listMessages: async (query) => {
+      queries.push(query);
+      return [
+        { id: 'sheet-1', threadId: 'thread-sheet' },
+        { id: 'sheet-2', threadId: 'thread-sheet' },
+        { id: 'workflow-1', threadId: 'thread-workflow' },
+      ];
+    },
+    getMessage: async (id) => {
+      if (id === 'workflow-1') {
+        return {
+          id,
+          threadId: 'thread-workflow',
+          from: 'GitHub <notifications@github.com>',
+          subject: 'Workflow run requested',
+          internalDate: '1795200000000',
+          body: `A workflow run was requested by Austine Jefwa. ${'Build details. '.repeat(500)}`,
+        };
+      }
+      return {
+        id,
+        threadId: 'thread-sheet',
+        from: 'Google Drive <drive-shares-noreply@google.com>',
+        subject: 'A spreadsheet was shared with you',
+        internalDate: id === 'sheet-1' ? '1795100000000' : '1795200000000',
+        body: `Austine Jefwa (austinejefwa09@gmail.com) has invited you to edit the following spreadsheet. ${'Spreadsheet details. '.repeat(500)}`,
+      };
+    },
+  });
+  const result = await tools.execute('gmail_search', {
+    query: 'from:google.com',
+    searchTerms: ['workflow'],
+    maxResults: 5,
+    message: 'Did Austine Jefwa send me anything recently?',
+  }) as {
+    success: boolean;
+    data: {
+      messages: Array<{
+        body?: string;
+        receivedAt?: { timeZone: string };
+        interpretation: { humanInitiator?: { name: string } };
+      }>;
+      retrieval: { queryCount: number; candidateCount: number; messageCount: number };
+      rankedMatches: Array<Record<string, unknown>>;
+    };
+  };
+
+  assert.equal(queries.length, 3);
+  assert.ok(queries.includes('"austine jefwa" newer_than:30d'));
+  assert.equal(result.success, true);
+  assert.equal(result.data.retrieval.queryCount, 3);
+  assert.equal(result.data.retrieval.candidateCount, 3);
+  assert.equal(result.data.retrieval.messageCount, 2);
+  assert.ok(result.data.messages.every((message) => (message.body?.length ?? 0) <= 3_500));
+  assert.ok(result.data.messages.every((message) => message.receivedAt?.timeZone === 'Africa/Nairobi'));
+  assert.ok(result.data.messages.some((message) =>
+    message.interpretation.humanInitiator?.name === 'Austine Jefwa'));
+  assert.ok(result.data.rankedMatches.every((match) => !('data' in match)));
+  assert.ok(JSON.stringify(result).length < 10_000);
+});
+
+test('Gmail body retrieval authentication failures are not downgraded to partial success', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const tools = registerAppTools(calendar, {
+    listMessages: async () => [{ id: 'message-1' }],
+    getMessage: async () => {
+      throw new GoogleAuthError(
+        'GOOGLE_AUTHORIZATION_REVOKED',
+        'Google authorization was revoked.',
+      );
+    },
+  });
+  const result = await tools.execute('gmail_search', {
+    query: 'from:sender@example.test',
+    message: 'Find recent email from this sender',
+  }) as {
+    success: boolean;
+    error: { code: string };
+  };
+
+  assert.equal(result.success, false);
+  assert.equal(result.error.code, 'GOOGLE_AUTHORIZATION_REVOKED');
 });
 
 test('Calendar lookup propagates Google API failures instead of returning empty results', async () => {
@@ -178,6 +569,47 @@ test('Calendar periods use timezone-aware day and week boundaries', () => {
   assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'upcoming' }), {
     timeMin: fixedNow.toISOString(),
   });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'this_morning' }), {
+    timeMin: '2026-11-19T21:00:00.000Z',
+    timeMax: '2026-11-20T09:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'this_afternoon' }), {
+    timeMin: '2026-11-20T09:00:00.000Z',
+    timeMax: '2026-11-20T15:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'this_weekend' }), {
+    timeMin: '2026-11-20T21:00:00.000Z',
+    timeMax: '2026-11-22T21:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'tonight' }), {
+    timeMin: '2026-11-20T15:00:00.000Z',
+    timeMax: '2026-11-20T21:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'last_week' }), {
+    timeMin: '2026-11-08T21:00:00.000Z',
+    timeMax: '2026-11-15T21:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({ ...options, period: 'next_month' }), {
+    timeMin: '2026-11-30T21:00:00.000Z',
+    timeMax: '2026-12-31T21:00:00.000Z',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({
+    ...options,
+    startDate: '2026-11-20',
+    endDate: '2026-11-21',
+  }), {
+    timeMin: '2026-11-19T21:00:00.000Z',
+    timeMax: '2026-11-21T21:00:00.000Z',
+  });
+  assert.throws(() => getCalendarLookupTimeRange({
+    ...options,
+    startDate: '2026-02-30',
+  }), /valid date/);
+  assert.throws(() => getCalendarLookupTimeRange({
+    ...options,
+    startDate: '2026-11-21',
+    endDate: '2026-11-20',
+  }), /before startDate/);
 });
 
 test('Calendar lookup API reports that Google OAuth must be completed', async () => {
@@ -197,6 +629,12 @@ test('Calendar lookup API reports that Google OAuth must be completed', async ()
   try {
     await app.ready();
     assert.ok(app.swagger().paths?.['/api/google/calendar/events']);
+    const invalidRange = await app.inject({
+      method: 'GET',
+      url: '/api/google/calendar/events?startDate=2026-02-30',
+    });
+    assert.equal(invalidRange.statusCode, 400);
+    assert.equal(invalidRange.json().error.code, 'INVALID_CALENDAR_QUERY');
     const response = await app.inject({
       method: 'GET',
       url: '/api/google/calendar/events?period=today',

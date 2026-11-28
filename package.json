@@ -4,8 +4,9 @@
   "description": "",
   "main": "dist/index.js",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "dev": "npm run build:dashboard && tsx watch src/index.ts",
+    "build": "rm -rf dist && tsc -p tsconfig.json && npm run build:dashboard",
+    "build:dashboard": "tsc -p tsconfig.dashboard.json",
     "start": "node dist/src/index.js",
     "workers": "tsx src/workers/index.ts",
     "db:generate": "drizzle-kit generate",
@@ -24,6 +25,7 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "@fastify/cors": "^11.4.3",
     "@fastify/static": "^10.1.12",
     "@fastify/swagger": "^9.9.4",
     "@fastify/swagger-ui": "^6.1.3",

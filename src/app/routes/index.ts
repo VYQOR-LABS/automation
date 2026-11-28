@@ -1,0 +1,13 @@
+export { registerAiAndApprovalRoutes } from './ai-approvals.js';
+export { registerGoogleCalendarRoute } from './google-calendar.js';
+export { registerGoogleGmailReadRoute } from './google-gmail-read.js';
+export { registerGoogleGmailSendRoute } from './google-gmail-send.js';
+export { registerGoogleOAuthRoutes } from './google-oauth.js';
+export { registerMessageIngestRoute } from './messaging-ingest.js';
+export { registerDashboardRoutes } from './dashboard.js';
+export { registerMessageSendRoute } from './messaging-send.js';
+export { registerSystemRoutes } from './system.js';
+export { registerWhatsAppTemplateListRoute } from './whatsapp-template-list.js';
+export { registerWhatsAppNumberRoutes } from './whatsapp-numbers.js';
+export { registerWhatsAppTemplateRoutes } from './whatsapp-templates.js';
+export { registerWhatsAppWebhookRoutes } from './whatsapp-webhooks.js';

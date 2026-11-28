@@ -1,5 +1,6 @@
 import {
   boolean,
+  bigserial,
   jsonb,
   numeric,
   pgEnum,
@@ -146,6 +147,36 @@ export const aiRuns = pgTable('ai_runs', {
   startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
   errorMessage: text('error_message'),
+});
+
+export const executionTraces = pgTable('execution_traces', {
+  id: uuid('id').primaryKey(),
+  flowId: varchar('flow_id', { length: 255 }).notNull(),
+  requestText: text('request_text').notNull(),
+  status: varchar('status', { length: 16 }).notNull().default('running'),
+  intent: varchar('intent', { length: 128 }),
+  tools: jsonb('tools').$type<string[]>().notNull().default([]),
+  model: varchar('model', { length: 128 }),
+  fallbackUsed: boolean('fallback_used').notNull().default(false),
+  finalResponse: text('final_response'),
+  durationMs: numeric('duration_ms', { precision: 20, scale: 0 }),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+});
+
+export const executionTraceEvents = pgTable('execution_trace_events', {
+  sequence: bigserial('sequence', { mode: 'number' }).primaryKey(),
+  executionId: uuid('execution_id').notNull().references(() => executionTraces.id, {
+    onDelete: 'cascade',
+  }),
+  stage: varchar('stage', { length: 128 }).notNull(),
+  status: varchar('status', { length: 16 }).notNull(),
+  timestamp: timestamp('timestamp', { withTimezone: true }).notNull().defaultNow(),
+  durationMs: numeric('duration_ms', { precision: 20, scale: 0 }),
+  input: jsonb('input'),
+  output: jsonb('output'),
+  error: text('error'),
+  metadata: jsonb('metadata'),
 });
 
 export const approvalRequests = pgTable('approval_requests', {
