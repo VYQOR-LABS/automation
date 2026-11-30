@@ -17,6 +17,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function countRecords(data: unknown): number {
   if (Array.isArray(data)) return data.length;
   if (!isRecord(data)) return data === undefined || data === null ? 0 : 1;
+  if (Array.isArray(data.candidateSlots) && data.candidateSlots.length > 0) {
+    return data.candidateSlots.length;
+  }
+  if (typeof data.historicalEventCount === 'number' ||
+      typeof data.availabilityEventCount === 'number') {
+    return (typeof data.historicalEventCount === 'number' ? data.historicalEventCount : 0) +
+      (typeof data.availabilityEventCount === 'number' ? data.availabilityEventCount : 0);
+  }
   for (const key of ['messages', 'events', 'results', 'matches', 'rankedMatches']) {
     if (Array.isArray(data[key])) return data[key].length;
   }
@@ -30,7 +38,7 @@ export function getToolExecutionState(result: ToolResult): ToolExecutionState {
       : undefined;
     const errorCode = error?.code;
     const code = errorCode?.toUpperCase() ?? '';
-    if (/AUTHENTICATION|NOT_CONNECTED|REFRESH_TOKEN|RECONNECT/.test(code)) {
+    if (/AUTHENTICATION|NOT_CONNECTED|TOKEN_REFRESH|REFRESH_TOKEN|RECONNECT/.test(code)) {
       return { tool: result.tool, status: 'authentication_required', ...(errorCode ? { errorCode } : {}) };
     }
     if (/AUTHORIZATION|PERMISSION|SCOPE|FORBIDDEN/.test(code)) {
@@ -42,6 +50,18 @@ export function getToolExecutionState(result: ToolResult): ToolExecutionState {
   const data = result.data;
   const resultCount = countRecords(data);
   if (isRecord(data) && isRecord(data.retrieval)) {
+    if (data.retrieval.partial === true) {
+      const failedResultCount = [
+        data.retrieval.historicalStatus,
+        data.retrieval.availabilityStatus,
+      ].filter((status) => status === 'failed').length;
+      return {
+        tool: result.tool,
+        status: 'partial',
+        resultCount,
+        failedResultCount: failedResultCount || 1,
+      };
+    }
     const failedResultCount =
       (typeof data.retrieval.failedMessageCount === 'number'
         ? data.retrieval.failedMessageCount

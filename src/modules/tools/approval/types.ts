@@ -5,6 +5,7 @@ export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 export const ACTION_RISK: Readonly<Record<string, ToolRisk>> = {
   memory_search: 'low',
   calendar_lookup: 'low',
+  calendar_scheduling_lookup: 'low',
   calendar_create: 'low',
   calendar_update: 'medium',
   calendar_delete: 'high',

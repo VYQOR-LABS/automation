@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { logger } from '../../lib/logger.js';
+import { config } from '../../config.js';
 import { GoogleAuthError } from '../../modules/google/google.service.js';
 import { getGoogleRequestUrl } from '../../modules/google/google-api-logger.js';
 import { googleFailure } from './shared.js';
@@ -17,7 +18,7 @@ export async function registerGoogleCalendarRoute(api: FastifyInstance, context:
         tags: ['Google'],
         summary: 'List events from the primary Google Calendar',
         description:
-          'Reads Calendar events using Vico AI’s connected Google account. Supports relative periods and inclusive YYYY-MM-DD date ranges; defaults to upcoming events and Africa/Nairobi timezone.',
+          `Reads Calendar events using Vico AI’s connected Google account. Supports relative periods and inclusive YYYY-MM-DD date ranges; defaults to upcoming events and ${config.appTimeZone} timezone.`,
         querystring: {
           type: 'object',
           properties: {
@@ -32,8 +33,8 @@ export async function registerGoogleCalendarRoute(api: FastifyInstance, context:
             },
             timeZone: {
               type: 'string',
-              default: 'Africa/Nairobi',
-              example: 'Africa/Nairobi',
+              default: config.appTimeZone,
+              example: config.appTimeZone,
             },
             startDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
             endDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
@@ -116,7 +117,7 @@ export async function registerGoogleCalendarRoute(api: FastifyInstance, context:
           'tomorrow', 'this_week', 'this_weekend', 'next_week', 'last_week', 'this_month',
           'last_month', 'next_month', 'upcoming',
         ]).default('upcoming'),
-        timeZone: z.string().min(1).default('Africa/Nairobi'),
+        timeZone: z.string().min(1).default(config.appTimeZone),
         startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       }).superRefine((value, context) => {

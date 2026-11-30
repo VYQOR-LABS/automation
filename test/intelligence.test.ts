@@ -13,6 +13,15 @@ test('recognizes exact birthday lookup and calendar retrieval terms', () => {
   assert.ok(result.searchTerms.includes('maryam'));
 });
 
+test('recognizes future meeting scheduling based on historical calendar patterns', () => {
+  const result = intelligence.understand(
+    "I think it's time we had another session with the AutoNest team. Check my calendar and see when we last met. I'd like to schedule another session next week, preferably at the same time we usually meet if that time is still available. Let me know what works best before adding anything to my calendar.",
+  );
+
+  assert.equal(result.intent, 'calendar_scheduling');
+  assert.deepEqual(result.tools, ['calendar_scheduling_lookup']);
+});
+
 test('recognizes spelling variations as possible entity matches', () => {
   const result = intelligence.understand("When is Marriam's bday?");
   assert.equal(result.intent, 'birthday_lookup');
@@ -79,6 +88,88 @@ test('extracts a person from a related-to request and separates relevance streng
     'strong_contextual_match',
     'weak_mention',
   ]);
+});
+
+test('keeps task instructions out of Gmail entities and search terms', () => {
+  const decision = intelligence.understand(
+    'Review my recent emails and LinkedIn notifications from the last 30 days. Identify messages related to PayAssure, VYQOR Labs, business operations, taxation, software development and business opportunities.',
+  );
+  const entities = decision.entities.map(({ original }) => original.toLowerCase());
+
+  assert.equal(entities.includes('review'), false);
+  assert.equal(decision.searchTerms.includes('review'), false);
+  assert.ok(entities.includes('payassure'));
+  assert.ok(entities.includes('vyqor labs'));
+});
+
+test('does not extract sentence starters as entities in cross-source questions', () => {
+  const decision = intelligence.understand(
+    'Check my recent emails and calendar events. Is there anything scheduled in my calendar that relates to a meeting, task or commitment mentioned in my emails? Identify the closest upcoming event, explain the connection, and tell me if there is anything I need to prepare. If you cannot find a clear connection, say so rather than guessing.',
+  );
+  const entities = decision.entities.map(({ original }) => original.toLowerCase());
+
+  assert.deepEqual(decision.tools, ['gmail_search', 'calendar_lookup']);
+  assert.equal(entities.some((entity) => ['is', 'i', 'if'].includes(entity)), false);
+});
+
+test('rejects unrelated recent messages for cross-source email and calendar questions', () => {
+  const decision = intelligence.understand(
+    'Check my recent emails and calendar events. Is there anything scheduled in my calendar that relates to a meeting, task or commitment mentioned in my emails?',
+  );
+  const messages = [
+    interpretGmailMessage({
+      subject: 'Google device setup notification',
+      from: 'Google <no-reply@example.test>',
+      body: 'Please finish setting up your device today.',
+    }),
+    interpretGmailMessage({
+      subject: 'Finance Assistant job alert',
+      from: 'LinkedIn Job Alerts <updates@example.test>',
+      body: 'A new finance assistant role is available. Apply now.',
+    }),
+    interpretGmailMessage({
+      subject: 'Meeting request',
+      from: 'Organizer <organizer@example.test>',
+      body: 'Please confirm your meeting on December 4 and bring the signed agreement.',
+    }),
+  ];
+
+  const ranked = intelligence.rankGmailResults(messages, decision);
+
+  assert.equal(ranked.find(({ value }) => value === messages[0])?.relevance, 'unrelated');
+  assert.equal(ranked.find(({ value }) => value === messages[1])?.relevance, 'unrelated');
+  assert.equal(ranked.find(({ value }) => value === messages[2])?.relevance, 'related_mention');
+});
+
+test('ranks older direct business evidence above recent unrelated security notifications', () => {
+  const decision = intelligence.understand(
+    'Review recent emails about PayAssure, VYQOR Labs, business operations, and taxation.',
+  );
+  const olderBusinessEmail = interpretGmailMessage({
+    id: 'business-1',
+    subject: 'PayAssure and VYQOR Labs settlement operations',
+    body: 'The teams discussed merchant onboarding and taxation.',
+    internalDate: '1794000000000',
+  });
+  const recentGoogleNotification = interpretGmailMessage({
+    id: 'security-1',
+    from: 'Google <no-reply@accounts.google.com>',
+    subject: 'Google verification code',
+    body: 'Your verification code is 123456.',
+    internalDate: '1795600000000',
+  });
+
+  const ranked = intelligence.rankGmailResults(
+    [recentGoogleNotification, olderBusinessEmail],
+    decision,
+    ['PayAssure', 'VYQOR Labs', 'business operations', 'taxation'],
+  );
+
+  assert.equal(ranked[0]?.value, olderBusinessEmail);
+  assert.equal(ranked[0]?.relevance, 'direct_match');
+  assert.equal(ranked[1]?.value, recentGoogleNotification);
+  assert.equal(ranked[1]?.relevance, 'unrelated');
+  assert.ok(ranked[0]?.evidence.some((item) => item.includes('requested entity')));
 });
 
 test('keeps an ambiguous next-week request advisory instead of forcing Calendar', () => {

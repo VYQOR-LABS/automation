@@ -30,6 +30,7 @@ export type AiProviderInput = {
     input?: unknown;
     output?: unknown;
     durationMs?: number;
+    metadata?: Record<string, unknown>;
   }) => Promise<void> | void;
   context?: string[];
   contextualAnalysis?: string;

@@ -12,6 +12,14 @@ const googleRedirectUri = process.env.GOOGLE_REDIRECT_URI ?? (
     ? new URL('/google/redirect', configuredPublicBaseUrl).toString()
     : 'http://localhost:3020/google/redirect'
 );
+const appTimeZone = process.env.APP_TIME_ZONE ?? 'Africa/Nairobi';
+
+try {
+  new Intl.DateTimeFormat('en', { timeZone: appTimeZone }).format(new Date());
+} catch (error) {
+  if (!(error instanceof RangeError)) throw error;
+  throw new Error('APP_TIME_ZONE must be a valid IANA time zone identifier.');
+}
 
 function positiveInteger(value: string | undefined, defaultValue: number, name: string) {
   const parsed = value === undefined ? defaultValue : Number(value);
@@ -101,6 +109,7 @@ export const config = {
   redisPort: Number(process.env.REDIS_PORT ?? 6379),
   appName: process.env.APP_NAME ?? 'Vico AI',
   appBaseUrl,
+  appTimeZone,
   ...loadAiConfig(),
   embeddingModel: process.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
   whatsappApiVersion: process.env.WHATSAPP_API_VERSION ?? 'v25.0',

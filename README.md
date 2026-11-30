@@ -14,7 +14,11 @@ OLLAMA_MODEL=phi3
 OLLAMA_NUM_CTX=2048
 OLLAMA_NUM_PREDICT=200
 OLLAMA_TIMEOUT_MS=120000
+APP_TIME_ZONE=Africa/Nairobi
 ```
+
+`APP_TIME_ZONE` is the valid IANA timezone used when a Calendar request does
+not specify one and the user's saved timezone is unavailable.
 
 Run Ollama locally, download the model, then start the application:
 
@@ -51,6 +55,43 @@ refresh, and refresh persistence log only operation metadata and timings.
 Tokens, authorization codes, email contents, calendar event contents, and Gmail
 search queries are not included. The default `LOG_LEVEL=info` includes these
 lifecycle logs.
+
+### Internal execution dashboard
+
+The TypeScript control dashboard is served at `/dashboard`. Configure a long,
+random `VICO_DASHBOARD_TOKEN` before using it; the browser prompts for this
+bearer token and keeps it in the current tab's session storage. Dashboard API
+routes return `503` until the token is configured and require it on every
+request. Keep the service behind HTTPS and a trusted private network as well;
+this token protects the new dashboard APIs, not the application's other
+pre-existing HTTP endpoints.
+
+Apply the database migration before starting the dashboard:
+
+```sh
+npm run db:migrate
+npm run build
+npm start
+```
+
+For local development, `npm run dev` compiles the browser TypeScript and starts
+the existing Fastify server. Open `http://localhost:3000/dashboard`.
+
+The dashboard offers an API playground, searchable/paginated execution history,
+SSE updates backed by persisted events, an AI inspector, integration
+configuration indicators, and recent execution logs. The new
+`/api/dashboard/run`, `/api/dashboard/config`, and `/api/dashboard/executions`
+endpoints are protected by the dashboard bearer token. SSE uses database
+polling, so updates and reconnect replay work across app processes; a dropped
+browser connection does not cancel execution.
+
+Execution records are retained for 30 days. Credentials and email addresses
+are redacted; email bodies, snippets, and raw bodies are omitted from persisted
+trace fields. Oversized text fields include an explicit truncation marker.
+Consequently, model input and tool context in the inspector reflect the actual
+provider payload with these privacy redactions applied; do not use trace data
+as an unredacted source archive. Integration indicators show configuration
+presence only and do not claim a live connection test.
 
 ### Single-owner configuration
 

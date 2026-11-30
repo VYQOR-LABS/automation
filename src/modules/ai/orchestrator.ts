@@ -30,6 +30,7 @@ export class AiOrchestrator {
         message: request.message,
       });
     }
+    const executionStartedAt = process.hrtime.bigint();
     try {
       const result = await this.processTracked({ ...request, executionId, flowId });
       const response = typeof result === 'object' && result !== null
@@ -40,16 +41,15 @@ export class AiOrchestrator {
             provider?: string;
             model?: string;
             response?: string;
+            workflowStatus?: string;
             timings?: { totalMs?: number };
           }
         : {};
       await this.deps.executionTrace?.update(executionId, {
-        status: 'completed',
+        status: response.workflowStatus === 'failed' ? 'failed' : 'completed',
         intent: response.intent,
-        tools: [
-          ...(response.toolResult?.tool ? [response.toolResult.tool] : []),
-          ...(response.toolResults?.flatMap((tool) => tool.tool ? [tool.tool] : []) ?? []),
-        ],
+        tools: response.toolResults?.flatMap((tool) => tool.tool ? [tool.tool] : []) ??
+          (response.toolResult?.tool ? [response.toolResult.tool] : []),
         model: response.model,
         fallbackUsed: response.provider !== 'ollama' && response.provider !== 'openai',
         finalResponse: response.response,
@@ -66,11 +66,32 @@ export class AiOrchestrator {
       });
       return result;
     } catch (error) {
-      await this.deps.executionTrace?.update(executionId, { status: 'failed' });
+      const errorCode = error !== null && typeof error === 'object' &&
+        'code' in error && typeof error.code === 'string'
+        ? error.code
+        : 'EXECUTION_FAILED';
+      const errorMessage = error instanceof Error
+        ? error.message
+        : 'The execution failed with an unknown error.';
+      const lastEvent = await this.deps.executionTrace?.getLatestEvent(executionId);
+      const failureStage = lastEvent?.status === 'failed' && lastEvent.stage !== 'request'
+        ? lastEvent.stage
+        : lastEvent?.stage ?? 'request';
+      const durationMs = elapsedMs(executionStartedAt);
+      await this.deps.executionTrace?.update(executionId, {
+        status: 'failed',
+        durationMs,
+      });
       await this.deps.executionTrace?.record(executionId, {
         stage: 'request',
         status: 'failed',
         error: error instanceof Error ? error.name : 'UnknownError',
+        durationMs,
+        output: {
+          failureStage,
+          code: errorCode,
+          message: errorMessage,
+        },
       });
       throw error;
     }
@@ -91,6 +112,17 @@ export class AiOrchestrator {
       totalMs: 0,
     };
 
+    await this.deps.executionTrace?.record(executionId, {
+      stage: 'provider_resolution',
+      status: 'completed',
+      output: {
+        configuredProvider: config.aiProvider,
+        configuredModel: config.aiProvider === 'ollama'
+          ? config.ollamaModel
+          : config.openAiModel,
+        providerInstance: this.deps.aiProvider.constructor.name,
+      },
+    });
     logger.info({ flowId, userId: request.userId, messageLength: request.message.length, requestTimestamp: wallStartedAt, provider: this.deps.aiProvider.constructor.name }, 'ai.request.started');
 
     let memoryMatches: OrchestratorState['memoryMatches'] = [];
@@ -185,16 +217,39 @@ export class AiOrchestrator {
 
     const selectedTools = [...plannedTools]
       .sort((left, right) => (left.priority ?? Number.MAX_SAFE_INTEGER) - (right.priority ?? Number.MAX_SAFE_INTEGER));
+    const planShapeValidationStartedAt = process.hrtime.bigint();
     if (
       selectedTools.length === 0 ||
       (planningDecision.action === 'execute_multiple_tools' && selectedTools.length < 2)
     ) {
+      const code = selectedTools.length === 0 ? 'EMPTY_TOOL_PLAN' : 'INSUFFICIENT_TOOL_COUNT';
+      const reason = selectedTools.length === 0 ? 'empty_tool_plan' : 'insufficient_tool_count';
+      const failedRule = selectedTools.length === 0 ? 'non_empty_plan' : 'multiple_tool_count';
+      const explanation = selectedTools.length === 0
+        ? 'The planner selected tool execution but did not provide any tools.'
+        : 'A multi-tool action must select at least two tools.';
       logger.error({
         flowId,
         userId: request.userId,
-        validationReason: selectedTools.length === 0 ? 'empty_tool_plan' : 'insufficient_tool_count',
+        validationReason: reason,
+        validationCode: code,
+        failedRule,
+        explanation,
         selectedToolCount: selectedTools.length,
       }, 'ai.tool.plan_validation.failed');
+      await this.deps.executionTrace?.record(executionId, {
+        stage: 'tool_plan_validation',
+        status: 'failed',
+        durationMs: elapsedMs(planShapeValidationStartedAt),
+        input: { action: planningDecision.action, rejectedPlan: selectedTools },
+        output: {
+          status: 'rejected',
+          code,
+          failedRule,
+          explanation,
+          rejectedPlan: selectedTools,
+        },
+      });
       return finishDirect(
         state,
         'I could not safely validate the requested lookup plan. Please rephrase your request.',
@@ -212,6 +267,7 @@ export class AiOrchestrator {
       approvalService: this.deps.approvalService,
       selectedTools,
       executionId,
+      resolveUserTimeZone: this.deps.resolveUserTimeZone,
       executionTrace: this.deps.executionTrace,
     });
     if (!execution.valid) {

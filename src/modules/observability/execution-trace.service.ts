@@ -14,6 +14,10 @@ export type ExecutionStageEvent = {
   metadata?: unknown;
 };
 
+export type ExecutionTraceRecorder = {
+  record(executionId: string, event: ExecutionStageEvent): Promise<unknown>;
+};
+
 export type ExecutionTraceEvent = {
   sequence: number;
   executionId: string;

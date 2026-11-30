@@ -3,6 +3,7 @@ import type { IntelligenceService } from '../../intelligence/intelligence.servic
 import type { MemoryService } from '../../memory/memory.service.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import {
+  AiProviderError,
   PlanningJsonError,
   PlanningSchemaError,
   type AiPlanningDecision,
@@ -53,7 +54,7 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
     output: intelligence,
   });
   const lookupTools = toolList.filter(({ name }) =>
-    name === 'calendar_lookup' || name === 'gmail_search');
+    name === 'calendar_lookup' || name === 'calendar_scheduling_lookup' || name === 'gmail_search');
   logger.info({
     flowId,
     userId: request.userId,
@@ -91,13 +92,20 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
           durationMs: event.durationMs,
           input: event.input,
           output: event.output,
-          metadata: { model: event.model, phase: 'planning' },
+          metadata: {
+            provider: aiProvider.constructor.name,
+            model: event.model,
+            phase: 'planning',
+            ...event.metadata,
+          },
         });
       },
       context,
       planningHints: [
         `Non-binding intelligence hint: ${intelligence.reasoning}`,
         `Possible information sources (non-binding): ${intelligence.tools.join(', ') || 'none'}.`,
+        `Possible named entities (non-binding): ${intelligence.entities.map(({ original }) => original).join(', ') || 'none'}.`,
+        `Possible time expressions (non-binding): ${intelligence.timeExpressions.join(', ') || 'none'}.`,
         `Possible search terms (non-binding): ${intelligence.searchTerms.join(', ')}.`,
       ],
       availableTools: lookupTools,
@@ -108,14 +116,33 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
       stage: 'request_planning',
       status: 'completed',
       durationMs: elapsedMs(providerStartedAt),
-      output: { provider: planned.provider, model: planned.model, decision: planned.decision },
+      output: {
+        provider: planned.provider,
+        model: planned.model,
+        selectedModel: planned.model,
+        decision: planned.decision,
+      },
     });
   } catch (error) {
+    const errorCode = error instanceof AiProviderError
+      ? error.code
+      : error instanceof PlanningJsonError
+        ? 'PLANNING_INVALID_JSON'
+        : error instanceof PlanningSchemaError
+          ? 'PLANNING_INVALID_SCHEMA'
+          : 'PLANNING_FAILED';
     await executionTrace?.record(executionId, {
       stage: 'request_planning',
       status: 'failed',
       durationMs: elapsedMs(providerStartedAt),
       error: error instanceof Error ? error.name : 'UnknownError',
+      output: {
+        provider: aiProvider.constructor.name,
+        code: errorCode,
+        message: error instanceof Error
+          ? error.message
+          : 'The planning stage failed with an unknown error.',
+      },
     });
     const fallback = error instanceof PlanningJsonError || error instanceof PlanningSchemaError
       ? createPhraseFallback(request.message)

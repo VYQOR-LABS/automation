@@ -433,10 +433,14 @@ test('Gmail search preserves successfully retrieved messages when some full-mess
   assert.equal(result.data.messages[0]?.subject, 'Available message');
   assert.deepEqual(result.data.retrieval, {
     queryCount: 1,
-    searchQueries: ['from:sender@example.test'],
+    searchQueries: ['from:sender@example.test newer_than:30d'],
     searchTerms: [],
+    requestedTopics: [],
+    requestedEntities: ['sender@example.test'],
     failedQueryCount: 0,
+    failedQueries: [],
     candidateCount: 2,
+    rejectedCount: 0,
     messageCount: 1,
     fullBodyCount: 1,
     failedMessageCount: 1,
@@ -509,7 +513,103 @@ test('Gmail lookup searches a named initiator, deduplicates threads, and returns
   assert.ok(result.data.messages.some((message) =>
     message.interpretation.humanInitiator?.name === 'Austine Jefwa'));
   assert.ok(result.data.rankedMatches.every((match) => !('data' in match)));
-  assert.ok(JSON.stringify(result).length < 10_000);
+  const serializedLength = JSON.stringify(result).length;
+  assert.ok(serializedLength < 10_000, `Serialized Gmail result is ${serializedLength} characters.`);
+});
+
+test('Gmail search expands complex topics independently, applies the requested date range, and rejects unrelated candidates', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const queries: string[] = [];
+  const tools = registerAppTools(calendar, {
+    listMessages: async (query) => {
+      queries.push(query);
+      return [
+        { id: 'google-code', threadId: 'google-thread' },
+        { id: 'linkedin-post', threadId: 'linkedin-thread' },
+        { id: 'older-business-email', threadId: 'business-thread' },
+      ];
+    },
+    getMessage: async (id) => {
+      if (id === 'google-code') {
+        return {
+          id,
+          threadId: 'google-thread',
+          from: 'Google <no-reply@accounts.google.com>',
+          subject: 'Google verification code',
+          internalDate: '1795600000000',
+          body: 'Your Google sign-in verification code is 123456.',
+        };
+      }
+      if (id === 'linkedin-post') {
+        return {
+          id,
+          threadId: 'linkedin-thread',
+          from: 'LinkedIn <updates@linkedin.com>',
+          subject: 'LinkedIn network update',
+          internalDate: '1795500000000',
+          body: 'Austine Jefwa shared a post about PayAssure merchant onboarding opportunities.',
+        };
+      }
+      return {
+        id,
+        threadId: 'business-thread',
+        from: 'Operations <ops@example.test>',
+        subject: 'PayAssure and VYQOR Labs settlement operations',
+        internalDate: '1794000000000',
+        body: 'We discussed merchant onboarding, taxation, and software development.',
+      };
+    },
+  });
+  const topics = [
+    'PayAssure',
+    'VYQOR Labs',
+    'business operations',
+    'taxation',
+    'software development',
+    'business opportunities',
+  ];
+  const result = await tools.execute('gmail_search', {
+    query: 'Review',
+    searchQueries: ['"PayAssure"', '"VYQOR Labs"', '"business operations"', '"taxation"', '"software development"'],
+    requestedTopics: topics,
+    requestedEntities: ['PayAssure', 'VYQOR Labs'],
+    maxResults: 5,
+    message: `Review my recent emails and LinkedIn notifications from the last 30 days. Identify messages related to ${topics.join(', ')}.`,
+  }) as {
+    success: boolean;
+    data: {
+      messages: Array<{ id?: string; subject?: string; interpretation?: { humanInitiator?: { name: string } } }>;
+      retrieval: {
+        searchQueries: string[];
+        candidateCount: number;
+        rejectedCount: number;
+        requestedTopics: string[];
+      };
+      rankedMatches: Array<{
+        id?: string;
+        relevanceScore: number;
+        classification: string;
+        evidence: string[];
+      }>;
+    };
+  };
+
+  assert.equal(result.success, true);
+  assert.ok(queries.length > 1);
+  assert.ok(queries.every((query) => /newer_than:30d/.test(query)));
+  assert.equal(queries.some((query) => query === 'Review newer_than:30d'), false);
+  assert.equal(result.data.retrieval.candidateCount, 3);
+  assert.equal(result.data.retrieval.rejectedCount, 1);
+  assert.deepEqual(result.data.retrieval.requestedTopics, topics);
+  assert.deepEqual(result.data.messages.map(({ id }) => id), [
+    'older-business-email',
+    'linkedin-post',
+  ]);
+  assert.equal(result.data.messages[1]?.interpretation?.humanInitiator?.name, 'Austine Jefwa');
+  assert.ok(result.data.rankedMatches.some((match) =>
+    match.id === 'google-code' &&
+    match.classification === 'unrelated' &&
+    match.relevanceScore === 0));
 });
 
 test('Gmail body retrieval authentication failures are not downgraded to partial success', async () => {

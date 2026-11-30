@@ -168,7 +168,7 @@ export async function registerDashboardRoutes(
         polling = false;
       }
     };
-    const pollingInterval = setInterval(() => void poll(), 1000);
+    const pollingInterval = setInterval(() => void poll(), 250);
     try {
       await poll();
     } catch (error) {

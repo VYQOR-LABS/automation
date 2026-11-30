@@ -52,6 +52,34 @@ test('Gmail search uses the shared authenticated client and returns actual messa
   ]);
 });
 
+test('Gmail message listing follows page tokens until the requested result count is reached', async (t) => {
+  const { gmailClient, service } = createGmailService();
+  const pageTokens: Array<string | undefined> = [];
+  const pageSizes: Array<number | undefined> = [];
+  t.mock.method(gmailClient.users.messages, 'list', async (params) => {
+    pageTokens.push(params.pageToken ?? undefined);
+    pageSizes.push(params.maxResults ?? undefined);
+    return {
+      status: 200,
+      data: params.pageToken
+        ? { messages: [{ id: 'message-3', threadId: 'thread-3' }] }
+        : {
+            messages: [
+              { id: 'message-1', threadId: 'thread-1' },
+              { id: 'message-2', threadId: 'thread-2' },
+            ],
+            nextPageToken: 'next-page',
+          },
+    };
+  });
+
+  const messages = await service.listMessages('newer_than:30d', 3);
+
+  assert.deepEqual(pageTokens, [undefined, 'next-page']);
+  assert.deepEqual(pageSizes, [3, 1]);
+  assert.deepEqual(messages.map(({ id }) => id), ['message-1', 'message-2', 'message-3']);
+});
+
 test('Gmail read decodes the text/plain MIME part and returns message metadata', async (t) => {
   const { gmailClient, service } = createGmailService();
   const text = 'Hello from a nested MIME message.';

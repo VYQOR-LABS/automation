@@ -1,3 +1,5 @@
+import { config } from '../../../config.js';
+
 export type CalendarLookupPeriod =
   | 'yesterday'
   | 'today'
@@ -113,7 +115,7 @@ function parseDate(value: string, field: string): DateParts {
 export function getCalendarLookupTimeRange(
   {
     period = 'upcoming',
-    timeZone = 'Africa/Nairobi',
+    timeZone = config.appTimeZone,
     now = new Date(),
     startDate,
     endDate,

@@ -35,6 +35,94 @@ type DashboardConfig = {
   integrations: Array<{ name: string; configured: boolean; detail: string }>;
 };
 
+type ExecutionDiagnostics = {
+  configuredProvider?: string;
+  configuredModel?: string;
+  selectedModel?: string;
+  invokedModel?: string;
+  lastSuccessfulStage?: string;
+  failureStage?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getExecutionDiagnostics(execution: Execution): ExecutionDiagnostics {
+  const events = execution.events ?? [];
+  let diagnostics: ExecutionDiagnostics = {};
+  let lastSuccessfulStage: string | undefined;
+  let failureEvent: TraceEvent | undefined;
+  for (const event of events) {
+    const output = isRecord(event.output) ? event.output : {};
+    const metadata = isRecord(event.metadata) ? event.metadata : {};
+    const input = isRecord(event.input) ? event.input : {};
+    if (event.status === 'completed') lastSuccessfulStage = event.stage;
+    if (execution.status === 'failed' && event.status === 'failed' && event.stage !== 'request') {
+      failureEvent = event;
+    }
+    if (event.stage === 'provider_resolution') {
+      diagnostics = {
+        ...diagnostics,
+        ...(typeof output.configuredProvider === 'string'
+          ? { configuredProvider: output.configuredProvider }
+          : {}),
+        ...(typeof output.configuredModel === 'string'
+          ? { configuredModel: output.configuredModel }
+          : {}),
+      };
+    }
+    if (event.stage === 'request_planning' && event.status === 'completed') {
+      diagnostics.selectedModel = typeof output.selectedModel === 'string'
+        ? output.selectedModel
+        : typeof output.model === 'string'
+          ? output.model
+          : undefined;
+    }
+    if (event.stage === 'model_input') {
+      const requestModel = typeof input.model === 'string' ? input.model : undefined;
+      diagnostics.invokedModel = typeof metadata.model === 'string'
+        ? metadata.model
+        : requestModel;
+      if (!diagnostics.configuredProvider && typeof metadata.provider === 'string') {
+        diagnostics.configuredProvider = metadata.provider;
+      }
+    }
+  }
+  if (execution.status === 'failed' && !failureEvent) {
+    failureEvent = events.find((event) => event.stage === 'request' && event.status === 'failed');
+  }
+  if (failureEvent) {
+    const output = isRecord(failureEvent.output) ? failureEvent.output : {};
+    const requestFailure = events.find((event) => event.stage === 'request' && event.status === 'failed');
+    const requestOutput = isRecord(requestFailure?.output) ? requestFailure.output : {};
+    diagnostics = {
+      ...diagnostics,
+      failureStage: typeof requestOutput.failureStage === 'string'
+        ? requestOutput.failureStage
+        : failureEvent.stage,
+      errorCode: typeof output.code === 'string'
+        ? output.code
+        : typeof requestOutput.code === 'string'
+          ? requestOutput.code
+          : 'Not recorded in this trace',
+      errorMessage: typeof output.message === 'string'
+        ? output.message
+        : typeof requestOutput.message === 'string'
+          ? requestOutput.message
+          : failureEvent.error === 'AiProviderError'
+            ? 'The AI provider could not complete the request; this trace does not contain its specific error code.'
+            : failureEvent.error ?? 'The failure did not include an error message.',
+    };
+  }
+  return {
+    ...diagnostics,
+    lastSuccessfulStage,
+  };
+}
+
 const byId = <T extends HTMLElement>(id: string) => {
   const element = document.getElementById(id);
   if (!element) throw new Error(`Missing dashboard element: ${id}`);
@@ -287,6 +375,7 @@ function renderPlayground() {
 
 async function followExecution(executionId: string) {
   const status = document.getElementById('playground-status');
+  document.getElementById('live-timeline')?.replaceChildren();
   if (status) status.textContent = `Execution ${executionId} is running…`;
   try {
     const response = await fetch(`/api/dashboard/executions/${executionId}/events`, {
@@ -306,23 +395,74 @@ async function followExecution(executionId: string) {
         if (data) {
           const event = JSON.parse(data) as TraceEvent;
           if (status) status.textContent = `${event.stage}: ${event.status}`;
-          const item = element('div', undefined, 'event-item');
-          item.append(
-            element('span', event.stage, 'event-stage'),
-            element('span', event.status, `badge ${event.status}`),
-            element('span', event.durationMs === undefined ? '' : `${event.durationMs} ms`),
-          );
-          document.getElementById('live-timeline')?.append(item);
+          const liveTimeline = document.getElementById('live-timeline');
+          if (event.stage === 'final_response' || (event.stage === 'request' && event.status === 'failed')) {
+            if (liveTimeline) liveTimeline.replaceChildren();
+            if (status) status.textContent = event.status === 'failed'
+              ? 'Execution failed. Live logs discarded.'
+              : 'Execution complete. Live logs discarded.';
+          } else if (liveTimeline) {
+            const item = element('div', undefined, 'event-item');
+            const timestamp = typeof event.timestamp === 'string'
+              ? new Date(event.timestamp).toLocaleTimeString()
+              : '';
+            const details = element('details', undefined, 'live-event-details') as HTMLDetailsElement;
+            if (
+              event.stage === 'model_input' ||
+              event.stage === 'model_output' ||
+              event.stage.startsWith('tool_feedback') ||
+              event.stage.startsWith('tool:') ||
+              event.stage.startsWith('tool_validation:') ||
+              event.stage.startsWith('tool_execution:') ||
+              event.stage === 'tool_plan_validation' ||
+              event.stage === 'calendar_timezone_resolution' ||
+              event.stage === 'context_construction'
+            ) {
+              details.open = true;
+            }
+            const summary = element('summary', `${timestamp}${event.durationMs === undefined || event.durationMs === null ? '' : ` · ${event.durationMs} ms`} · exact payload`);
+            const payload = element('pre', json({
+              timestamp: event.timestamp,
+              durationMs: event.durationMs ?? null,
+              input: event.input ?? null,
+              output: event.output ?? null,
+              error: event.error ?? null,
+              metadata: event.metadata ?? null,
+            }));
+            details.append(summary, payload);
+            item.append(
+              element('span', event.stage, 'event-stage'),
+              element('span', event.status, `badge ${event.status}`),
+              details,
+            );
+            liveTimeline.append(item);
+          }
         }
       }
       if (done) break;
     }
+    document.getElementById('live-timeline')?.replaceChildren();
     currentExecution = await api<Execution>(`/api/dashboard/executions/${executionId}`);
-    const result = currentExecution.finalResponse ?? 'Execution finished without a final response.';
+    const diagnostics = getExecutionDiagnostics(currentExecution);
+    const result = currentExecution.finalResponse ??
+      (diagnostics.errorMessage
+        ? `Execution failed${diagnostics.failureStage ? ` during ${diagnostics.failureStage}` : ''}${diagnostics.errorCode ? ` (${diagnostics.errorCode})` : ''}: ${diagnostics.errorMessage}`
+        : 'Execution finished without a final response.');
     byId<HTMLPreElement>('response-viewer').textContent = result;
-    byId<HTMLDivElement>('response-meta').textContent =
-      `${currentExecution.status} · ${currentExecution.model ?? 'No model'} · ${currentExecution.durationMs ?? '—'} ms · ${executionId}`;
-    if (status) status.textContent = 'Execution complete.';
+    byId<HTMLDivElement>('response-meta').textContent = [
+      currentExecution.status,
+      `Provider: ${diagnostics.configuredProvider ?? 'not recorded'}`,
+      `Configured model: ${diagnostics.configuredModel ?? 'not recorded'}`,
+      `Selected model: ${diagnostics.selectedModel ?? 'none recorded'}`,
+      `Invoked model: ${diagnostics.invokedModel ?? 'none recorded'}`,
+      currentExecution.durationMs !== null && currentExecution.durationMs !== undefined
+        ? `${currentExecution.durationMs} ms`
+        : 'Duration unavailable',
+      executionId,
+    ].filter(Boolean).join(' · ');
+    if (status) status.textContent = currentExecution.status === 'failed'
+      ? 'Execution failed. See the response and execution diagnostics.'
+      : 'Execution complete.';
   } catch (error) {
     if (status) {
       status.textContent = error instanceof Error ? error.message : 'Live updates failed.';
@@ -478,8 +618,10 @@ function renderInspector(execution?: Execution) {
     'Original request',
     'System instructions',
     'Context',
+    'Tool outcomes',
     'Model input',
     'Model output',
+    'Execution diagnostics',
     'Final response',
     'Fallback information',
     'Timeline',
@@ -487,6 +629,7 @@ function renderInspector(execution?: Execution) {
   const tabRow = element('div', undefined, 'tab-row');
   const content = element('pre');
   const details = execution.events ?? [];
+  const diagnostics = getExecutionDiagnostics(execution);
   const modelInputs = details.filter((event) => event.stage === 'model_input');
   const modelOutputs = details.filter((event) => event.stage === 'model_output');
   const systemMessages = modelInputs.flatMap((event) => {
@@ -497,7 +640,13 @@ function renderInspector(execution?: Execution) {
   const values = new Map<string, unknown>([
     ['Original request', { request: execution.requestText, startedAt: execution.startedAt, flowId: execution.flowId }],
     ['System instructions', systemMessages],
-    ['Context', details.filter((event) => ['memory_search', 'context_construction', 'intent_entity_extraction'].includes(event.stage))],
+    ['Context', details.filter((event) => ['memory_search', 'context_construction', 'retrieval_result_analysis', 'intent_entity_extraction'].includes(event.stage))],
+    ['Tool outcomes', details.filter((event) =>
+      event.stage === 'tool_plan_validation' ||
+      event.stage === 'calendar_timezone_resolution' ||
+      event.stage.startsWith('tool_validation:') ||
+      event.stage.startsWith('tool_execution:') ||
+      event.stage.startsWith('tool:'))],
     ['Model input', modelInputs],
     ['Model output', modelOutputs],
     ['Final response', { response: execution.finalResponse, status: execution.status, providerModel: execution.model }],
@@ -505,6 +654,18 @@ function renderInspector(execution?: Execution) {
       used: execution.fallbackUsed,
       selectedModelOrFallback: execution.model,
       relatedEvents: details.filter((event) => event.stage === 'model_execution'),
+    }],
+    ['Execution diagnostics', {
+      configuredProvider: diagnostics.configuredProvider ?? 'Not recorded in this trace',
+      configuredModel: diagnostics.configuredModel ?? 'Not recorded in this trace',
+      selectedModel: diagnostics.selectedModel ?? 'No successful planning decision recorded',
+      invokedModel: diagnostics.invokedModel ?? 'No model input recorded',
+      lastSuccessfulStage: diagnostics.lastSuccessfulStage ?? 'None recorded',
+      failureStage: diagnostics.failureStage ?? 'Not recorded',
+      errorCode: diagnostics.errorCode ?? 'Not recorded',
+      errorMessage: diagnostics.errorMessage ?? 'No failure message recorded',
+      executionDurationMs: execution.durationMs ?? null,
+      status: execution.status,
     }],
     ['Timeline', details],
   ]);

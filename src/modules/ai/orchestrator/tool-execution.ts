@@ -1,11 +1,12 @@
 import { logger } from '../../../lib/logger.js';
+import { config } from '../../../config.js';
 import type { ApprovalService } from '../../tools/approval.service.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import type { AiPlannedTool } from '../provider.js';
 import type { OrchestratorRequest, OrchestratorTimings, ProviderToolResult } from './types.js';
-import { validateToolPlan } from './tool-plan-validation.js';
+import { validateToolPlan, type ToolPlanFailure } from './tool-plan-validation.js';
 import { elapsedMs, isStructuredToolResult } from './utils.js';
-import type { ExecutionTraceService } from '../../observability/execution-trace.service.js';
+import type { ExecutionTraceRecorder } from '../../observability/execution-trace.service.js';
 
 type ToolExecutionOptions = {
   request: OrchestratorRequest;
@@ -16,7 +17,8 @@ type ToolExecutionOptions = {
   approvalService: ApprovalService;
   selectedTools: AiPlannedTool[];
   executionId: string;
-  executionTrace?: ExecutionTraceService;
+  resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
+  executionTrace?: ExecutionTraceRecorder;
 };
 
 export type ToolExecutionResult =
@@ -33,6 +35,201 @@ type ExecutionOutcome = {
   raw: unknown;
 };
 
+function validIanaTimeZone(value: string | undefined): value is string {
+  if (!value?.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: value }).format(new Date());
+    return true;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return false;
+  }
+}
+
+function localDateString(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function resolveCalendarScope(
+  message: string,
+  arguments_: Record<string, unknown>,
+  timeZone: string,
+) {
+  const resolved = { ...arguments_ };
+  const adjustments: string[] = [];
+  const validPeriods = new Set([
+    'yesterday', 'today', 'this_morning', 'this_afternoon', 'tonight', 'tomorrow',
+    'this_week', 'this_weekend', 'next_week', 'last_week', 'this_month', 'last_month',
+    'next_month', 'upcoming',
+  ]);
+  const mentionedDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)]
+    .map(([date]) => date);
+
+  if ('requiresFullContent' in resolved) {
+    delete resolved.requiresFullContent;
+    adjustments.push('removed_tool_metadata:requiresFullContent');
+  }
+  if ('maxResults' in resolved) {
+    delete resolved.maxResults;
+    adjustments.push('removed_gmail_only_argument:maxResults');
+  }
+
+  if (mentionedDates.length > 0) {
+    if (resolved.startDate !== mentionedDates[0] || resolved.endDate !== mentionedDates[1]) {
+      adjustments.push('replaced_planner_dates_with_user_dates');
+    }
+    resolved.startDate = mentionedDates[0];
+    if (mentionedDates[1]) resolved.endDate = mentionedDates[1];
+    else delete resolved.endDate;
+    delete resolved.period;
+  } else {
+    if ('startDate' in resolved || 'endDate' in resolved) {
+      delete resolved.startDate;
+      delete resolved.endDate;
+      adjustments.push('removed_unrequested_date_range');
+    }
+
+    const requestedPeriod = /\bthis weekend\b/i.test(message) ? 'this_weekend'
+      : /\bthis morning\b/i.test(message) ? 'this_morning'
+        : /\bthis afternoon\b/i.test(message) ? 'this_afternoon'
+          : /\btonight\b/i.test(message) ? 'tonight'
+            : /\byesterday\b/i.test(message) ? 'yesterday'
+              : /\btomorrow\b/i.test(message) ? 'tomorrow'
+                : /\bnext week\b/i.test(message) ? 'next_week'
+                  : /\blast week\b/i.test(message) ? 'last_week'
+                    : /\bthis week\b/i.test(message) ? 'this_week'
+                      : /\bnext month\b/i.test(message) ? 'next_month'
+                        : /\blast month\b/i.test(message) ? 'last_month'
+                          : /\bthis month\b/i.test(message) ? 'this_month'
+                            : /\btoday\b/i.test(message) ? 'today'
+                              : /\b(?:closest|nearest|upcoming)\b/i.test(message) ? 'upcoming'
+                                : undefined;
+    if (requestedPeriod) {
+      if (resolved.period !== requestedPeriod) {
+        adjustments.push(`period:${String(resolved.period ?? 'omitted')}->${requestedPeriod}`);
+      }
+      resolved.period = requestedPeriod;
+    } else if (/\brecent\b|\blast 30 (?:calendar )?days\b/i.test(message)) {
+      const end = new Date();
+      const start = new Date(`${localDateString(end, timeZone)}T00:00:00.000Z`);
+      start.setUTCDate(start.getUTCDate() - 29);
+      resolved.startDate = start.toISOString().slice(0, 10);
+      resolved.endDate = localDateString(end, timeZone);
+      delete resolved.period;
+      adjustments.push('mapped_recent_to_last_30_days');
+    } else if (typeof resolved.period !== 'string' || !validPeriods.has(resolved.period)) {
+      if (resolved.period !== undefined) adjustments.push('removed_unsupported_planner_period');
+      delete resolved.period;
+    }
+  }
+
+  if (typeof resolved.q === 'string') {
+    const genericCalendarTerms = new Set([
+      'a', 'an', 'and', 'appointment', 'appointments', 'calendar', 'commitment',
+      'commitments', 'event', 'events', 'from', 'in', 'is', 'meeting', 'meetings',
+      'my', 'of', 'or', 'related', 'scheduled', 'task', 'tasks', 'the', 'to',
+      'upcoming',
+    ]);
+    const queryTerms = resolved.q.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+    if (queryTerms.length === 0 || queryTerms.every((term) => genericCalendarTerms.has(term))) {
+      adjustments.push(queryTerms.length === 0 ? 'removed_empty_query' : 'removed_non_specific_query');
+      delete resolved.q;
+    }
+  }
+  return { arguments: resolved, adjustments };
+}
+
+function getExplicitTimeZone(message: string) {
+  const labeled = /\b(?:time\s*zone|timezone)\s*(?:is|to|in|:)?\s*([^,.!?;]+)/i.exec(message);
+  if (labeled?.[1]) {
+    const value = labeled[1].trim().replace(/^["']|["']$/g, '');
+    if (/\b(?:my|your|the)?\s*local\b/i.test(value)) return undefined;
+    return { value, valid: validIanaTimeZone(value) };
+  }
+  const identifier = /\b(?:[A-Za-z_+-]+\/[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*|UTC)\b/g;
+  for (const [value] of message.matchAll(identifier)) {
+    if (validIanaTimeZone(value)) return { value, valid: true };
+  }
+  return undefined;
+}
+
+async function resolveCalendarTimeZone(
+  userId: string,
+  message: string,
+  resolver?: (userId: string) => Promise<string | undefined>,
+) {
+  const explicit = getExplicitTimeZone(message);
+  if (explicit) {
+    return explicit.valid
+      ? { timeZone: explicit.value, source: 'user_request' as const }
+      : { error: 'The explicitly requested time zone must be a valid IANA identifier.' };
+  }
+
+  let preference: string | undefined;
+  let preferenceError: string | undefined;
+  if (resolver) {
+    try {
+      preference = await resolver(userId);
+    } catch (error) {
+      preferenceError = error instanceof Error ? error.name : 'UnknownError';
+      logger.warn({
+        userId,
+        errorName: preferenceError,
+        fallbackTimeZone: config.appTimeZone,
+      }, 'ai.calendar.timezone_preference.failed');
+    }
+  }
+  if (validIanaTimeZone(preference)) {
+    return {
+      timeZone: preference,
+      source: 'user_preference' as const,
+      ...(preferenceError ? { preferenceError } : {}),
+    };
+  }
+  if (preference) {
+    preferenceError = 'InvalidUserTimeZonePreference';
+    logger.warn({
+      userId,
+      errorCode: preferenceError,
+      fallbackTimeZone: config.appTimeZone,
+    }, 'ai.calendar.timezone_preference.invalid');
+  }
+  return {
+    timeZone: config.appTimeZone,
+    source: 'application_config' as const,
+    ...(preferenceError ? { preferenceError } : {}),
+  };
+}
+
+function filterGmailDebugData(tool: string, data: unknown) {
+  if (
+    tool !== 'gmail_search' ||
+    typeof data !== 'object' ||
+    data === null ||
+    Array.isArray(data)
+  ) return data;
+  const providerData = { ...(data as Record<string, unknown>) };
+  const messageIds = new Set(
+    (Array.isArray(providerData.messages) ? providerData.messages : [])
+      .filter((message) =>
+        typeof message === 'object' && message !== null && 'id' in message)
+      .map((message) => String((message as { id: unknown }).id)),
+  );
+  if (Array.isArray(providerData.rankedMatches)) {
+    providerData.rankedMatches = providerData.rankedMatches.filter((match) =>
+      typeof match === 'object' && match !== null && 'id' in match &&
+      messageIds.has(String((match as { id: unknown }).id)));
+  }
+  return providerData;
+}
+
 export async function executePlannedTools(options: ToolExecutionOptions): Promise<ToolExecutionResult> {
   const {
     request,
@@ -43,6 +240,7 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     approvalService,
     selectedTools,
     executionId,
+    resolveUserTimeZone,
     executionTrace,
   } = options;
   logger.info({
@@ -51,24 +249,129 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     selectedToolCount: selectedTools.length,
     selectedToolNames: selectedTools.map(({ name }) => name),
   }, 'ai.tool.plan_validation.started');
+  const validationStartedAt = process.hrtime.bigint();
+  const crossSourceTools = new Set(['calendar_lookup', 'gmail_search']);
+  const selectedToolNames = new Set(selectedTools.map(({ name }) => name));
+  const removedDependencies: Array<{ tool: string; dependency: string }> = [];
+  const calendarArgumentResolutions: Array<{
+    input: Record<string, unknown>;
+    output: Record<string, unknown>;
+  }> = [];
+  const explicitTimeZone = getExplicitTimeZone(request.message);
+  const calendarTimeZone = selectedTools.some(({ name }) =>
+    name === 'calendar_lookup' || name === 'calendar_scheduling_lookup')
+    ? await resolveCalendarTimeZone(request.userId, request.message, resolveUserTimeZone)
+    : undefined;
+  if (calendarTimeZone) {
+    await executionTrace?.record(executionId, {
+      stage: 'calendar_timezone_resolution',
+      status: calendarTimeZone.error ? 'failed' : 'completed',
+      output: {
+        ...(calendarTimeZone.timeZone ? { timeZone: calendarTimeZone.timeZone } : {}),
+        source: calendarTimeZone.source,
+        ...(calendarTimeZone.error ? { error: calendarTimeZone.error } : {}),
+        ...('preferenceError' in calendarTimeZone && calendarTimeZone.preferenceError
+          ? { preferenceError: calendarTimeZone.preferenceError }
+          : {}),
+        ...(explicitTimeZone ? { explicitRequestValueValid: explicitTimeZone.valid } : {}),
+      },
+    });
+  }
+  const independentLookupPlan = selectedTools.map((tool) => {
+    const withResolvedTimeZone = (
+      tool.name === 'calendar_lookup' || tool.name === 'calendar_scheduling_lookup'
+    ) && calendarTimeZone
+      ? {
+          ...tool,
+          arguments: {
+            ...tool.arguments,
+            ...(calendarTimeZone.timeZone
+              ? { timeZone: calendarTimeZone.timeZone }
+              : explicitTimeZone
+                ? { timeZone: explicitTimeZone.value }
+                : {}),
+          },
+        }
+      : tool;
+    const calendarScope = withResolvedTimeZone.name === 'calendar_lookup'
+      ? resolveCalendarScope(
+          request.message,
+          withResolvedTimeZone.arguments,
+          calendarTimeZone?.timeZone ?? config.appTimeZone,
+        )
+      : undefined;
+    const withResolvedArguments = calendarScope
+      ? { ...withResolvedTimeZone, arguments: calendarScope.arguments }
+      : withResolvedTimeZone;
+    if (calendarScope?.adjustments.length) {
+      calendarArgumentResolutions.push({
+        input: { arguments: tool.arguments, originalRequest: request.message },
+        output: {
+          arguments: calendarScope.arguments,
+          adjustments: calendarScope.adjustments,
+        },
+      });
+    }
+    if (!crossSourceTools.has(withResolvedArguments.name) || !withResolvedArguments.dependsOn?.length) return withResolvedArguments;
+    const dependsOn = withResolvedArguments.dependsOn.filter((dependency) => {
+      const isIndependentSourceLookup =
+        crossSourceTools.has(dependency) &&
+        dependency !== withResolvedArguments.name &&
+        selectedToolNames.has(dependency);
+      if (isIndependentSourceLookup) {
+        removedDependencies.push({ tool: withResolvedArguments.name, dependency });
+        return false;
+      }
+      return true;
+    });
+    return { ...withResolvedArguments, dependsOn };
+  });
+  for (const resolution of calendarArgumentResolutions) {
+    await executionTrace?.record(executionId, {
+      stage: 'calendar_argument_resolution',
+      status: 'completed',
+      ...resolution,
+    });
+  }
+  if (removedDependencies.length > 0) {
+    logger.warn({
+      flowId,
+      userId: request.userId,
+      removedDependencies,
+      reason: 'cross_source_lookups_are_independent',
+    }, 'ai.tool.plan_dependencies.normalized');
+  }
   const validation = validateToolPlan({
     flowId,
     userId: request.userId,
     toolList,
     toolRegistry,
-    selectedTools,
+    selectedTools: independentLookupPlan,
   });
   if (!validation.valid) {
     logger.error({
       flowId,
       userId: request.userId,
       validationReason: validation.reason,
+      validationCode: validation.code,
+      failedRule: validation.failedRule,
       invalidToolNames: validation.invalidToolNames,
     }, 'ai.tool.plan_validation.failed');
     await executionTrace?.record(executionId, {
       stage: 'tool_plan_validation',
       status: 'failed',
-      output: { reason: validation.reason, invalidToolNames: validation.invalidToolNames },
+      durationMs: elapsedMs(validationStartedAt),
+      input: { rejectedPlan: selectedTools },
+      output: {
+        status: 'rejected',
+        reason: validation.reason,
+        code: validation.code,
+        failedRule: validation.failedRule,
+        explanation: validation.explanation,
+        failures: validation.failures,
+        invalidToolNames: validation.invalidToolNames,
+        rejectedPlan: selectedTools,
+      },
     });
     return {
       valid: false,
@@ -79,20 +382,108 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     };
   }
   const { executionPlan } = validation;
+  const validationFailures = validation.failures;
+  const failuresByTool = new Map(
+    validationFailures
+      .filter((failure): failure is ToolPlanFailure & { tool: string } => Boolean(failure.tool))
+      .map((failure) => [failure.tool, failure]),
+  );
+  const validToolNames = new Set(executionPlan.map(({ name }) => name));
+  const toolValidationStates = selectedTools.map((tool) => {
+    const failure = failuresByTool.get(tool.name);
+    return failure
+      ? {
+          tool: tool.name,
+          validationStatus: 'invalid',
+          executionStatus: 'skipped',
+          code: failure.code,
+          failedRule: failure.failedRule,
+          explanation: failure.explanation,
+          ...(failure.argumentIssues ? { argumentIssues: failure.argumentIssues } : {}),
+        }
+      : {
+          tool: tool.name,
+          validationStatus: validToolNames.has(tool.name) ? 'valid' : 'invalid',
+          executionStatus: 'pending',
+        };
+  });
   logger.info({
     flowId,
     userId: request.userId,
     validatedToolCount: executionPlan.length,
     validatedToolNames: executionPlan.map(({ name }) => name),
-  }, 'ai.tool.plan_validation.succeeded');
+    rejectedToolCount: validationFailures.length,
+    rejectedTools: validationFailures.map(({ tool, code, explanation }) => ({ tool, code, explanation })),
+  }, validationFailures.length > 0
+    ? 'ai.tool.plan_validation.partially_succeeded'
+    : 'ai.tool.plan_validation.succeeded');
   await executionTrace?.record(executionId, {
     stage: 'tool_plan_validation',
-    status: 'completed',
-    output: { plan: executionPlan.map(({ name, dependsOn }) => ({ name, dependsOn })) },
+    status: validationFailures.length > 0 ? 'failed' : 'completed',
+    durationMs: elapsedMs(validationStartedAt),
+    input: { proposedPlan: selectedTools },
+    output: {
+      status: validationFailures.length > 0 ? 'partially_validated' : 'validated',
+      plan: executionPlan,
+      toolStatuses: toolValidationStates,
+      failures: validationFailures,
+      ...(removedDependencies.length > 0 ? { removedDependencies } : {}),
+    },
   });
 
   const outcomes = new Map<string, ExecutionOutcome>();
   let pendingApproval: string | undefined;
+  for (const tool of selectedTools) {
+    const failure = failuresByTool.get(tool.name);
+    if (!failure) {
+      await executionTrace?.record(executionId, {
+        stage: `tool_validation:${tool.name}`,
+        status: 'completed',
+        input: { arguments: independentLookupPlan.find(({ name }) => name === tool.name)?.arguments },
+        output: { tool: tool.name, validationStatus: 'valid', executionStatus: 'pending' },
+      });
+      continue;
+    }
+    const raw = {
+      tool: tool.name,
+      success: false,
+      validationStatus: 'invalid',
+      error: { code: failure.code, message: failure.explanation },
+    };
+    outcomes.set(tool.name, {
+      provider: {
+        tool: tool.name,
+        success: false,
+        error: { code: failure.code, message: failure.explanation },
+      },
+      raw,
+    });
+    await executionTrace?.record(executionId, {
+      stage: `tool_validation:${tool.name}`,
+      status: 'failed',
+      input: { arguments: independentLookupPlan.find(({ name }) => name === tool.name)?.arguments },
+      output: {
+        tool: tool.name,
+        validationStatus: 'invalid',
+        executionStatus: 'skipped',
+        code: failure.code,
+        failedRule: failure.failedRule,
+        explanation: failure.explanation,
+        ...(failure.argumentIssues ? { argumentIssues: failure.argumentIssues } : {}),
+      },
+    });
+    await executionTrace?.record(executionId, {
+      stage: `tool:${tool.name}`,
+      status: 'skipped',
+      output: {
+        tool: tool.name,
+        validationStatus: 'invalid',
+        executionStatus: 'skipped',
+        code: failure.code,
+        explanation: failure.explanation,
+      },
+    });
+  }
   const remaining = new Map(executionPlan.map((tool) => [tool.name, tool]));
   while (remaining.size > 0) {
     const ready = [...remaining.values()]
@@ -113,6 +504,17 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
           success: false,
           error: { code: 'DEPENDENCY_FAILED', message: errorMessage },
         };
+        await executionTrace?.record(executionId, {
+          stage: `tool_execution:${plannedTool.name}`,
+          status: 'skipped',
+          output: {
+            tool: plannedTool.name,
+            validationStatus: 'valid',
+            executionStatus: 'skipped',
+            code: 'DEPENDENCY_FAILED',
+            explanation: errorMessage,
+          },
+        });
         return [plannedTool.name, { provider: failure, raw: failure }];
       }
 
@@ -145,6 +547,17 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
           message: evaluation.message,
         };
         pendingApproval ??= evaluation.message;
+        await executionTrace?.record(executionId, {
+          stage: `tool_execution:${plannedTool.name}`,
+          status: 'skipped',
+          output: {
+            tool: plannedTool.name,
+            validationStatus: 'valid',
+            executionStatus: 'pending_approval',
+            code: evaluation.status.toUpperCase(),
+            explanation: evaluation.message,
+          },
+        });
         return [plannedTool.name, {
           provider: {
             tool: plannedTool.name,
@@ -190,21 +603,33 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
           ? {
               tool: raw.tool,
               success: raw.success,
-              ...('data' in raw ? { data: raw.data } : {}),
+              ...('data' in raw
+                ? { data: filterGmailDebugData(raw.tool, raw.data) }
+                : {}),
               ...(raw.error ? { error: raw.error } : {}),
             }
           : { tool: plannedTool.name, success: true, data: raw };
       } catch (error) {
         executionErrorName = error instanceof Error ? error.name : 'UnknownError';
+        const errorCode = typeof error === 'object' && error !== null &&
+          'code' in error && typeof error.code === 'string'
+          ? error.code
+          : 'TOOL_EXECUTION_FAILED';
         raw = {
           tool: plannedTool.name,
           success: false,
-          error: 'The requested information could not be retrieved.',
+          error: {
+            code: errorCode,
+            message: 'The requested information could not be retrieved.',
+          },
         };
         providerResult = {
           tool: plannedTool.name,
           success: false,
-          error: 'The requested information could not be retrieved.',
+          error: {
+            code: errorCode,
+            message: 'The requested information could not be retrieved.',
+          },
         };
       }
       const durationMs = elapsedMs(toolStartedAt);
@@ -241,12 +666,38 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
         errorCode: getSafeErrorCode(providerResult),
       }, 'ai.tool.result');
       await executionTrace?.record(executionId, {
+        stage: `tool_feedback_received:${plannedTool.name}`,
+        status: providerResult.success ? 'completed' : 'failed',
+        durationMs,
+        input: { arguments: plannedTool.arguments },
+        output: raw,
+        ...(executionErrorName ? { error: executionErrorName } : {}),
+        metadata: { resultCount: recordCount, sizeBytes, providerResult },
+      });
+      await executionTrace?.record(executionId, {
         stage: `tool:${plannedTool.name}`,
         status: providerResult.success ? 'completed' : 'failed',
         durationMs,
         output: raw,
         ...(executionErrorName ? { error: executionErrorName } : {}),
-        metadata: { resultCount: recordCount, sizeBytes },
+        metadata: {
+          resultCount: recordCount,
+          sizeBytes,
+          validationStatus: 'valid',
+          executionStatus: providerResult.success ? 'completed' : 'failed',
+          ...(getSafeErrorCode(providerResult) ? { errorCode: getSafeErrorCode(providerResult) } : {}),
+        },
+      });
+      await executionTrace?.record(executionId, {
+        stage: `tool_execution:${plannedTool.name}`,
+        status: providerResult.success ? 'completed' : 'failed',
+        durationMs,
+        output: {
+          tool: plannedTool.name,
+          validationStatus: 'valid',
+          executionStatus: providerResult.success ? 'completed' : 'failed',
+          ...(getSafeErrorCode(providerResult) ? { errorCode: getSafeErrorCode(providerResult) } : {}),
+        },
       });
       return [plannedTool.name, { provider: providerResult, raw }];
     }));

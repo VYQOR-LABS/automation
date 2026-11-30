@@ -3,10 +3,12 @@ import { test } from 'node:test';
 import { logger } from '../src/lib/logger.js';
 import { AiOrchestrator } from '../src/modules/ai/orchestrator.js';
 import { OllamaService } from '../src/modules/ai/ollama.service.js';
-import type { AiProvider } from '../src/modules/ai/provider.js';
+import type { AiPlanningDecision, AiProvider } from '../src/modules/ai/provider.js';
 import { ApprovalService } from '../src/modules/tools/approval.service.js';
 import { ToolRegistry } from '../src/modules/tools/tool-registry.js';
 import { MemoryService } from '../src/modules/memory/memory.service.js';
+import { createContextualAnalysis, createContextualFallback } from '../src/modules/ai/orchestrator/contextual-analysis.js';
+import { interpretGmailMessage } from '../src/modules/google/gmail-result-interpreter.js';
 
 function plannedTool(tool: string): NonNullable<AiProvider['planRequest']> {
   return async () => ({
@@ -378,7 +380,10 @@ test('reports tool failures without substituting an empty successful result', as
   assert.deepEqual(result.toolResult, {
     tool: 'gmail_search',
     success: false,
-    error: 'The requested information could not be retrieved.',
+    error: {
+      code: 'TOOL_EXECUTION_FAILED',
+      message: 'The requested information could not be retrieved.',
+    },
   });
   assert.equal(synthesisCalled, false);
   assert.match(result.response, /couldn't complete the Gmail search/i);
@@ -548,4 +553,293 @@ test('Ollama failure for Gmail uses a context-aware Gmail fallback', async () =>
   assert.match(result.response, /Austine Jefwa.*human initiator/i);
   assert.match(result.response, /3 candidate messages couldn't be retrieved/i);
   assert.doesNotMatch(result.response, /calendar/i);
+});
+
+test('cross-source analysis links a meeting request to a recurring calendar event by exact date', () => {
+  const question = 'Check my recent emails and calendar events. Find the closest upcoming event related to a meeting, task or commitment in my emails.';
+  const email = interpretGmailMessage({
+    id: 'email-1',
+    threadId: 'thread-1',
+    subject: 'Meeting request',
+    from: 'Organizer <organizer@example.test>',
+    internalDate: String(Date.parse('2026-11-30T08:00:00Z')),
+    body: 'Please confirm our planning meeting on December 4 and bring the signed project brief.',
+  });
+  const results = [
+    {
+      tool: 'gmail_search',
+      success: true,
+      data: {
+        messages: [email],
+        retrieval: { messageCount: 1, fullBodyCount: 1, failedMessageCount: 0, failedQueryCount: 0 },
+      },
+    },
+    {
+      tool: 'calendar_lookup',
+      success: true,
+      data: {
+        query: { period: 'upcoming', timeZone: 'UTC' },
+        events: [
+          {
+            id: 'event-1',
+            recurringEventId: 'series-1',
+            summary: 'Weekly planning',
+            start: '2026-12-04T10:00:00Z',
+            end: '2026-12-04T11:00:00Z',
+            status: 'confirmed',
+          },
+          {
+            id: 'event-2',
+            recurringEventId: 'series-1',
+            summary: 'Weekly planning',
+            start: '2026-12-11T10:00:00Z',
+            end: '2026-12-11T11:00:00Z',
+            status: 'confirmed',
+          },
+        ],
+      },
+    },
+  ];
+  const states = [
+    { tool: 'gmail_search', status: 'success', resultCount: 1 },
+    { tool: 'calendar_lookup', status: 'success', resultCount: 2 },
+  ];
+
+  const analysis = createContextualAnalysis(question, results, states, new Date('2026-11-30T09:00:00Z'));
+  const fallback = createContextualFallback(analysis);
+
+  assert.equal(analysis.relationships.length, 1);
+  assert.equal(analysis.relationships[0]?.calendarEventSubject, 'Weekly planning');
+  assert.equal(analysis.relationships[0]?.classification, 'direct');
+  assert.match(fallback, /Weekly planning/);
+  assert.match(fallback, /Meeting request/);
+  assert.match(fallback, /04 Dec 2026/i);
+  assert.match(fallback, /bring the signed project brief/i);
+});
+
+test('executes Gmail and Calendar and sends their linked results to synthesis', async () => {
+  const calls: string[] = [];
+  let synthesisInput: Parameters<AiProvider['generateReply']>[0] | undefined;
+  const question = 'Check my recent emails and calendar events. Identify the closest upcoming event and its connection to any meeting commitment in my emails.';
+  const decision: AiPlanningDecision = {
+    action: 'execute_multiple_tools',
+    objective: 'Find an email commitment and its closest upcoming calendar event.',
+    confidence: 0.99,
+    tools: [
+      {
+        name: 'calendar_lookup',
+        arguments: { period: 'upcoming' },
+        priority: 1,
+      },
+      {
+        name: 'gmail_search',
+        arguments: { query: 'planning meeting December 4' },
+        priority: 2,
+      },
+    ],
+  };
+  const toolRegistry = new ToolRegistry();
+  toolRegistry.register({
+    name: 'calendar_lookup',
+    description: 'Read calendar events.',
+    risk: 'low',
+    async execute() {
+      calls.push('calendar_lookup');
+      return {
+        tool: 'calendar_lookup',
+        success: true,
+        data: {
+          query: { period: 'upcoming', timeZone: 'Africa/Nairobi' },
+          events: [{
+            id: 'event-1',
+            summary: 'Weekly planning',
+            start: '2026-12-04T10:00:00+03:00',
+            end: '2026-12-04T11:00:00+03:00',
+            status: 'confirmed',
+          }],
+        },
+      };
+    },
+  });
+  toolRegistry.register({
+    name: 'gmail_search',
+    description: 'Search Gmail messages.',
+    risk: 'low',
+    async execute() {
+      calls.push('gmail_search');
+      return {
+        tool: 'gmail_search',
+        success: true,
+        data: {
+          messages: [interpretGmailMessage({
+            id: 'email-1',
+            subject: 'Meeting request',
+            from: 'Organizer <organizer@example.test>',
+            internalDate: String(Date.parse('2026-11-30T08:00:00Z')),
+            body: 'Please confirm our planning meeting on December 4 and bring the signed project brief.',
+          })],
+          retrieval: { messageCount: 1, fullBodyCount: 1 },
+        },
+      };
+    },
+  });
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry,
+    approvalService: new ApprovalService(true),
+    aiProvider: {
+      async planRequest() {
+        return { provider: 'test', model: 'test', raw: JSON.stringify(decision), decision };
+      },
+      async generateReply(input) {
+        synthesisInput = input;
+        return {
+          provider: 'test',
+          model: 'test',
+          content: '“Meeting request” is related to “Weekly planning” because the email and event share December 4.',
+        };
+      },
+    },
+  });
+
+  const result = await orchestrator.process({ userId: 'user-1', message: question });
+
+  assert.deepEqual(calls, ['calendar_lookup', 'gmail_search']);
+  assert.deepEqual(
+    synthesisInput?.toolResults?.map(({ tool, success }) => ({ tool, success })),
+    [
+      { tool: 'calendar_lookup', success: true },
+      { tool: 'gmail_search', success: true },
+    ],
+  );
+  assert.equal(synthesisInput?.message, question);
+  const synthesisAnalysis = JSON.parse(synthesisInput?.contextualAnalysis ?? '{}') as {
+    relationships: Array<{ emailSubject: string; calendarEventSubject: string; evidence: string[] }>;
+  };
+  assert.equal(synthesisAnalysis.relationships.length, 1);
+  assert.equal(synthesisAnalysis.relationships[0]?.emailSubject, 'Meeting request');
+  assert.equal(synthesisAnalysis.relationships[0]?.calendarEventSubject, 'Weekly planning');
+  assert.ok(synthesisAnalysis.relationships[0]?.evidence.some((item) => item.includes('matching the event date')));
+  assert.match(result.response, /Meeting request.*Weekly planning/i);
+});
+
+test('cross-source analysis rejects unrelated email and calendar data without inventing a link', () => {
+  const question = 'Check my recent emails and calendar events and find any related commitments.';
+  const results = [
+    {
+      tool: 'gmail_search',
+      success: true,
+      data: {
+        messages: [interpretGmailMessage({
+          id: 'job-alert',
+          subject: 'Finance Assistant job alert',
+          from: 'LinkedIn Job Alerts <updates@example.test>',
+          body: 'A new finance assistant role is available. Apply now.',
+        })],
+        retrieval: { messageCount: 1, fullBodyCount: 1 },
+      },
+    },
+    {
+      tool: 'calendar_lookup',
+      success: true,
+      data: {
+        query: { period: 'upcoming', timeZone: 'UTC' },
+        events: [{
+          id: 'dentist',
+          summary: 'Dentist appointment',
+          start: '2026-12-02T10:00:00Z',
+          end: '2026-12-02T11:00:00Z',
+          status: 'confirmed',
+        }],
+      },
+    },
+  ];
+
+  const analysis = createContextualAnalysis(question, results, [
+    { tool: 'gmail_search', status: 'success', resultCount: 1 },
+    { tool: 'calendar_lookup', status: 'success', resultCount: 1 },
+  ], new Date('2026-11-30T09:00:00Z'));
+  const fallback = createContextualFallback(analysis);
+
+  assert.equal(analysis.relationships.length, 0);
+  assert.doesNotMatch(fallback, /Finance Assistant|Dentist appointment/);
+  assert.match(fallback, /no clear connection/i);
+});
+
+test('cross-source fallback reports a Gmail failure and preserves Calendar status', () => {
+  const question = 'Check my email and calendar for related commitments.';
+  const analysis = createContextualAnalysis(question, [
+    {
+      tool: 'gmail_search',
+      success: false,
+      error: { code: 'GOOGLE_TOKEN_REFRESH_FAILED', message: 'Gmail failed' },
+    },
+    {
+      tool: 'calendar_lookup',
+      success: true,
+      data: {
+        query: { period: 'upcoming', timeZone: 'UTC' },
+        events: [{ id: 'event-1', summary: 'Project review', start: '2026-12-02T10:00:00Z' }],
+      },
+    },
+  ], [
+    { tool: 'gmail_search', status: 'authentication_required', errorCode: 'GOOGLE_TOKEN_REFRESH_FAILED' },
+    { tool: 'calendar_lookup', status: 'success', resultCount: 1 },
+  ]);
+  const fallback = createContextualFallback(analysis);
+
+  assert.match(fallback, /Google connection needs attention \(GOOGLE_TOKEN_REFRESH_FAILED\)/);
+  assert.match(fallback, /Calendar events were retrieved \(1\)/);
+});
+
+test('cross-source fallback reports a Calendar failure while preserving email evidence', () => {
+  const question = 'Check my email and calendar for related commitments.';
+  const analysis = createContextualAnalysis(question, [
+    {
+      tool: 'gmail_search',
+      success: true,
+      data: {
+        messages: [interpretGmailMessage({
+          id: 'email-1',
+          subject: 'Planning meeting',
+          body: 'Please confirm the planning meeting on December 4.',
+        })],
+        retrieval: { messageCount: 1 },
+      },
+    },
+    {
+      tool: 'calendar_lookup',
+      success: false,
+      error: { code: 'CALENDAR_LOOKUP_FAILED', message: 'Calendar failed' },
+    },
+  ], [
+    { tool: 'gmail_search', status: 'success', resultCount: 1 },
+    { tool: 'calendar_lookup', status: 'failed', errorCode: 'CALENDAR_LOOKUP_FAILED' },
+  ]);
+  const fallback = createContextualFallback(analysis);
+
+  assert.match(fallback, /Calendar: the lookup could not be completed \(CALENDAR_LOOKUP_FAILED\)/);
+  assert.match(fallback, /Gmail returned 1 matching email/);
+});
+
+test('cross-source fallback distinguishes successful empty retrievals', () => {
+  const question = 'Check my email and calendar for related commitments.';
+  const analysis = createContextualAnalysis(question, [
+    {
+      tool: 'gmail_search',
+      success: true,
+      data: { messages: [], retrieval: { messageCount: 0 } },
+    },
+    {
+      tool: 'calendar_lookup',
+      success: true,
+      data: { query: { period: 'upcoming', timeZone: 'UTC' }, events: [] },
+    },
+  ], [
+    { tool: 'gmail_search', status: 'success_empty', resultCount: 0 },
+    { tool: 'calendar_lookup', status: 'success_empty', resultCount: 0 },
+  ]);
+
+  assert.match(createContextualFallback(analysis), /no upcoming events/i);
+  assert.match(createContextualFallback(analysis), /No relevant email commitments/i);
 });

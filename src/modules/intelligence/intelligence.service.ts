@@ -2,6 +2,7 @@ import type { MemoryRecord } from '../memory/memory.service.js';
 
 export type IntentCategory =
   | 'calendar_lookup'
+  | 'calendar_scheduling'
   | 'calendar_event_details'
   | 'birthday_lookup'
   | 'gmail_search'
@@ -55,7 +56,12 @@ const SEARCH_STOP_WORDS = new Set([
   'from', 'gmail', 'have', 'inbox', 'look', 'mail', 'me', 'message', 'messages',
   'recent', 'recently', 'search', 'send', 'sent', 'show', 'tell', 'that', 'the',
   'sender', 'someone', 'somebody', 'this', 'today', 'what', 'when', 'where',
-  'which', 'who', 'with',
+  'which', 'who', 'with', 'review', 'analyze', 'analyse', 'identify', 'summarize',
+  'summarise', 'explain', 'rank', 'highlight', 'connect', 'related', 'messages',
+  'message', 'notifications', 'notification', 'last', 'days', 'day', 'month',
+  'months', 'week', 'weeks', 'important', 'findings', 'email', 'emails',
+  'i', 'if', 'is', 'it', 'are', 'be', 'can', 'do', 'for', 'in', 'of', 'on',
+  'or', 'so', 'than', 'there', 'you',
 ]);
 const GENERIC_PERSON_WORDS = new Set(['anyone', 'person', 'sender', 'somebody', 'someone', 'this', 'user']);
 
@@ -115,6 +121,24 @@ function levenshtein(a: string, b: string) {
   return rows[b.length];
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function strings(value: unknown) {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+}
+
+function containsPhrase(text: string, phrase: string) {
+  const words = normalize(text).split(' ').filter(Boolean);
+  const phraseWords = normalize(phrase).split(' ').filter(Boolean);
+  if (phraseWords.length === 0 || phraseWords.some((word) => SEARCH_STOP_WORDS.has(word))) return false;
+  return words.some((_, index) =>
+    phraseWords.every((word, offset) => words[index + offset] === word));
+}
+
 export function fuzzySimilarity(a: string, b: string) {
   const left = normalize(a);
   const right = normalize(b);
@@ -140,10 +164,12 @@ export class IntelligenceService {
 
     const tools: string[] = [];
     let intent: IntentCategory = 'direct_conversation';
-    const emailSource = /\b(in my|from my|on my)?\s*(email|gmail|inbox|messages?)\b/.test(lower) ||
+    const emailSource = /\b(in my|from my|on my)?\s*(emails?|gmail|inbox|messages?)\b/.test(lower) ||
       /\bemail invitation(s)?\b|\binvitations?\b|\bdid anyone (send|email)\b/.test(lower) ||
       /\b(?:did|has|have)\b.{0,80}\b(?:send|email|share|invite|write)\b/.test(lower);
     const calendarSource = /\b(on my|in my)?\s*calendar\b/.test(lower);
+    const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,100}\b(?:meeting|session|appointment|event)\b|\b(?:meeting|session)\b.{0,80}\b(?:next week|tomorrow|this week|schedule|arrange|book)\b/i
+      .test(message);
     const asksPersonalSchedule = /\b(what|which|do i have|am i)\b.*\b(meetings?|appointments?|events?|schedule)\b/.test(lower);
     const explicitBirthday = /\bbirthday\b|\bbday\b/.test(lower);
 
@@ -151,6 +177,9 @@ export class IntelligenceService {
       intent = 'gmail_search';
       tools.push('gmail_search');
       if (calendarSource) tools.push('calendar_lookup');
+    } else if (calendarScheduling && calendarSource) {
+      intent = 'calendar_scheduling';
+      tools.push('calendar_scheduling_lookup');
     } else if (explicitBirthday) {
       intent = 'birthday_lookup';
       tools.push('calendar_lookup');
@@ -187,7 +216,7 @@ export class IntelligenceService {
       searchTerms.splice(12);
     }
 
-    let confidence = intent === 'direct_conversation' ? 0.99 : intent === 'calendar_lookup' || intent === 'gmail_search' || intent === 'birthday_lookup' || intent === 'memory_search' ? 0.92 : 0.72;
+    let confidence = intent === 'direct_conversation' ? 0.99 : intent === 'calendar_lookup' || intent === 'calendar_scheduling' || intent === 'gmail_search' || intent === 'birthday_lookup' || intent === 'memory_search' ? 0.92 : 0.72;
     if (entities.length > 0) {
       confidence = Math.max(confidence, 0.74 + entities.reduce((sum, entity) => sum + entity.confidence, 0) / 20);
     }
@@ -258,9 +287,13 @@ export class IntelligenceService {
     }
 
     const requestStopWords = new Set([
-      'check', 'did', 'find', 'have', 'hello', 'hey', 'how', 'look', 'please',
-      'recent', 'search', 'show', 'tell', 'what', 'when', 'where', 'which',
-      'who', 'would',
+      'analyze', 'analyse', 'check', 'connect', 'did', 'explain', 'find',
+      'have', 'hello', 'hey', 'highlight', 'how', 'identify', 'look', 'please',
+      'rank', 'recent', 'review', 'search', 'show', 'summarize', 'summarise',
+      'tell', 'what', 'when', 'where', 'which', 'who', 'would',
+      'a', 'an', 'and', 'are', 'as', 'be', 'can', 'do', 'for', 'i', 'if',
+      'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'so', 'than',
+      'the', 'there', 'this', 'to', 'we', 'you',
     ]);
     const capitalized = originalMessage.matchAll(/\b[A-Z][\p{L}\d&.-]*(?:\s+[A-Z][\p{L}\d&.-]*){0,2}\b/gu);
     for (const match of capitalized) {
@@ -313,21 +346,40 @@ export class IntelligenceService {
     ]);
   }
 
-  rankGmailResults(messages: unknown[], decision: IntelligenceDecision): RetrievalCandidate[] {
+  rankGmailResults(
+    messages: unknown[],
+    decision: IntelligenceDecision,
+    requestedTopics: string[] = [],
+    requestedEntities: string[] = [],
+  ): RetrievalCandidate[] {
     const requestedPerson = normalize(decision.requestedPerson ?? '');
     const personTokens = requestedPerson.split(' ').filter(Boolean);
-    return this.rankResults(messages, decision.searchTerms)
-      .map((candidate) => {
-        const message = candidate.value && typeof candidate.value === 'object'
-          ? candidate.value as Record<string, unknown>
+    const topics = [...new Set(requestedTopics.map(normalize).filter(Boolean))];
+    const entities = [...new Set([
+      ...decision.entities.flatMap((entity) => [
+        normalize(entity.original),
+        ...(entity.resolved ? [normalize(entity.resolved)] : []),
+        ...entity.candidates
+          .filter((candidate) => candidate.confidence >= 0.88)
+          .map((candidate) => normalize(candidate.value)),
+      ]),
+      ...requestedEntities.map(normalize),
+    ].filter((entity) => entity.length >= 3 && !SEARCH_STOP_WORDS.has(entity)))];
+    const terms = [...new Set(decision.searchTerms.map(normalize).filter((term) =>
+      term.length >= 3 && !SEARCH_STOP_WORDS.has(term)))];
+
+    return messages.map((value) => {
+        const message = value && typeof value === 'object'
+          ? value as Record<string, unknown>
           : {};
+        const subject = normalize(typeof message.subject === 'string' ? message.subject : '');
         const sender = normalize(typeof message.from === 'string' ? message.from : '');
         const recipient = normalize(typeof message.to === 'string' ? message.to : '');
-        const subject = normalize(typeof message.subject === 'string' ? message.subject : '');
         const body = normalize([
           typeof message.snippet === 'string' ? message.snippet : '',
           typeof message.body === 'string' ? message.body : '',
         ].join(' '));
+        const messageText = `${subject} ${sender} ${recipient} ${body}`;
         const messageInterpretation = message.interpretation &&
           typeof message.interpretation === 'object'
           ? message.interpretation as Record<string, unknown>
@@ -351,58 +403,99 @@ export class IntelligenceService {
             requestedPerson &&
             (allPersonTokensPresent(initiatorText) || allPersonTokensPresent(recipient)),
         );
-        const relatedMatch = Boolean(
-            requestedPerson &&
-            (allPersonTokensPresent(`${subject} ${body}`) ||
-              (subject.includes(requestedPerson) || body.includes(requestedPerson))),
+        const entitySubjectMatches = entities.filter((entity) =>
+          containsPhrase(subject, entity) || containsPhrase(sender, entity));
+        const entityBodyMatches = entities.filter((entity) => containsPhrase(body, entity));
+        const topicSubjectMatches = topics.filter((topic) => containsPhrase(subject, topic));
+        const topicBodyMatches = topics.filter((topic) => containsPhrase(body, topic));
+        const matchedTerms = terms.filter((term) =>
+          messageText.split(' ').includes(term));
+        const personMentioned = Boolean(
+          requestedPerson &&
+          (allPersonTokensPresent(`${subject} ${body}`) ||
+            containsPhrase(subject, requestedPerson) ||
+            containsPhrase(body, requestedPerson)),
         );
-        const weakMatch = Boolean(
-            requestedPerson &&
-            !relatedMatch &&
-            personTokens.some((token) => token.length >= 4 &&
-              `${sender} ${recipient} ${subject} ${body}`.split(' ').includes(token)),
-        );
-        const relevance: NonNullable<RetrievalCandidate['relevance']> = directMatch
-            ? 'direct_match'
-            : strongContextualMatch
-              ? 'strong_contextual_match'
-              : relatedMatch
-                ? 'related_mention'
-                : weakMatch
-                  ? 'weak_mention'
-                  : candidate.score > 0
-                    ? 'related_mention'
-                    : 'unrelated';
-        const relevanceScore = directMatch
-            ? 8
-            : strongContextualMatch
-              ? 7
-              : relatedMatch
-                ? 4
-                : weakMatch
-                  ? 1
-                  : 0;
-        const relevanceEvidence = directMatch
-            ? ['requested person matches the message sender']
-            : strongContextualMatch
-              ? [allPersonTokensPresent(initiatorText)
-                ? 'message metadata identifies the requested person as the human initiator'
-                : 'message recipient metadata matches the requested person']
-            : relatedMatch
-                ? ['requested person is mentioned in the subject or message content']
-                : weakMatch
-                  ? ['one part of the requested name appears without stronger identity evidence']
-                  : [];
+        const interpretation = isRecord(message.interpretation) ? message.interpretation : {};
+        const eventEvidence = strings(interpretation.eventEvidence);
+        const responseEvidence = strings(interpretation.responseEvidence);
+        const commitmentSignal = /\b(?:deadline|due\s+(?:on|by)|task\s+(?:is|to)|please\s+(?:prepare|complete|submit|review|bring|send|confirm)|you\s+(?:must|need to|are expected to)|(?:i|we)\s+(?:will|shall)|we agreed|committed to)\b/i
+          .test(`${subject} ${body}`);
+        const crossSourceRequest = decision.tools.includes('gmail_search') &&
+          decision.tools.includes('calendar_lookup');
+        const hasCrossSourceEvidence =
+          interpretation.eventOrInvitation === true ||
+          eventEvidence.length > 0 ||
+          responseEvidence.length > 0 ||
+          commitmentSignal;
+        const relevance: NonNullable<RetrievalCandidate['relevance']> = crossSourceRequest &&
+            !hasCrossSourceEvidence
+          ? 'unrelated'
+          : directMatch ||
+            entitySubjectMatches.length > 0 ||
+            topicSubjectMatches.length > 0
+          ? 'direct_match'
+          : strongContextualMatch || entityBodyMatches.length > 0 || topicBodyMatches.length > 0
+            ? 'strong_contextual_match'
+            : crossSourceRequest && hasCrossSourceEvidence
+              ? 'related_mention'
+              : personMentioned || matchedTerms.length >= 2
+              ? 'related_mention'
+              : matchedTerms.length === 1
+                ? 'weak_mention'
+                : 'unrelated';
+        const relevanceEvidence = [
+          ...(crossSourceRequest && !hasCrossSourceEvidence
+            ? ['message contains no meeting, response, deadline, task, or commitment evidence for the cross-source request']
+            : []),
+          ...(directMatch ? ['requested person matches the message sender'] : []),
+          ...(strongContextualMatch
+            ? [allPersonTokensPresent(initiatorText)
+              ? 'message metadata identifies the requested person as the human initiator'
+              : 'message recipient metadata matches the requested person']
+            : []),
+          ...entitySubjectMatches.map((entity) => `message subject or sender contains requested entity: ${entity}`),
+          ...entityBodyMatches.map((entity) => `message content contains requested entity: ${entity}`),
+          ...topicSubjectMatches.map((topic) => `subject contains requested topic: ${topic}`),
+          ...topicBodyMatches.map((topic) => `message content contains requested topic: ${topic}`),
+          ...(personMentioned && !directMatch && !strongContextualMatch
+            ? ['requested person is mentioned in the subject or message content']
+            : []),
+          ...matchedTerms.map((term) => `message text matches requested search term: ${term}`),
+        ];
         const explicitlyUrgent =
           messageInterpretation.urgency === 'explicitly_urgent';
+        const relevanceScore = crossSourceRequest && !hasCrossSourceEvidence
+          ? 0
+          : directMatch
+          ? 100
+          : entitySubjectMatches.length > 0
+            ? 90 + entitySubjectMatches.length
+            : topicSubjectMatches.length > 0
+              ? 80 + topicSubjectMatches.length
+              : strongContextualMatch
+                ? 70
+                : entityBodyMatches.length > 0
+                  ? 65 + entityBodyMatches.length
+                : topicBodyMatches.length > 0
+                  ? 60 + topicBodyMatches.length
+                  : personMentioned
+                    ? 45
+                    : matchedTerms.length >= 2
+                      ? 30 + matchedTerms.length
+                      : crossSourceRequest && hasCrossSourceEvidence
+                        ? 25
+                        : matchedTerms.length === 1
+                        ? 10
+                        : 0;
+        const evidence = [
+          ...relevanceEvidence,
+          ...(explicitlyUrgent ? ['explicitly urgent'] : []),
+        ];
         return {
-          ...candidate,
-          score: candidate.score + relevanceScore + (explicitlyUrgent ? 1 : 0),
-          evidence: [
-            ...candidate.evidence,
-            ...relevanceEvidence,
-            ...(explicitlyUrgent ? ['explicitly urgent'] : []),
-          ],
+          value,
+          score: relevanceScore + (explicitlyUrgent ? 1 : 0),
+          evidence,
           relevance,
         };
       })

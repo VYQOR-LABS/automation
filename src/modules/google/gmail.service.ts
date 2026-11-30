@@ -108,20 +108,34 @@ export class GmailService {
   }
 
   async listMessages(query = 'in:inbox', maxResults = 5) {
+    if (!Number.isInteger(maxResults) || maxResults < 1) {
+      throw new Error('Gmail maxResults must be a positive integer.');
+    }
     const authClient = await this.googleAuthService.getAuthenticatedGoogleClient();
     const gmailClient = this.createGmailClient(authClient);
-    const response = await logGoogleApiRequest({
-      service: 'gmail',
-      operation: 'users.messages.list',
-      request: () => gmailClient.users.messages.list({
-        userId: 'me',
-        q: query,
-        maxResults,
-      }),
-      getResultCount: (data) => data.messages?.length ?? 0,
-    });
+    const messages: Array<{ id?: string | null; threadId?: string | null }> = [];
+    const seenPageTokens = new Set<string>();
+    let pageToken: string | undefined;
+    do {
+      const response = await logGoogleApiRequest({
+        service: 'gmail',
+        operation: 'users.messages.list',
+        request: () => gmailClient.users.messages.list({
+          userId: 'me',
+          q: query,
+          maxResults: Math.min(maxResults - messages.length, 100),
+          ...(pageToken ? { pageToken } : {}),
+        }),
+        getResultCount: (data) => data.messages?.length ?? 0,
+      });
+      messages.push(...(response.data.messages ?? []));
+      const nextPageToken = response.data.nextPageToken ?? undefined;
+      if (!nextPageToken || seenPageTokens.has(nextPageToken)) break;
+      seenPageTokens.add(nextPageToken);
+      pageToken = nextPageToken;
+    } while (messages.length < maxResults);
 
-    return response.data.messages ?? [];
+    return messages.slice(0, maxResults);
   }
 
   async getMessage(messageId: string, includeBody = true) {

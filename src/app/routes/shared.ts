@@ -3,7 +3,7 @@ import { GoogleAuthError } from '../../modules/google/google.service.js';
 
 export function googleFailure(
   error: unknown,
-  tool: 'calendar_lookup' | 'gmail_search' | 'gmail_send',
+  tool: 'calendar_lookup' | 'calendar_scheduling_lookup' | 'gmail_search' | 'gmail_send',
 ) {
   const properties = typeof error === 'object' && error !== null
     ? error as { response?: { status?: unknown } | null }

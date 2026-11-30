@@ -18,6 +18,10 @@ type OllamaChatResponse = {
   message?: {
     content?: unknown;
   };
+  total_duration?: number;
+  load_duration?: number;
+  prompt_eval_duration?: number;
+  eval_duration?: number;
 };
 
 export class OllamaRequestClient {
@@ -86,8 +90,10 @@ export class OllamaRequestClient {
     const existing = this.planningInFlight.get(requestKey);
     if (existing) return existing;
 
-    const startedAt = Date.now();
+    const queuedAt = Date.now();
     const responsePromise = this.schedule('planning', safeInput.flowId, async () => {
+      const queueWaitMs = Date.now() - queuedAt;
+      const requestStartedAt = Date.now();
       const url = `${this.settings.ollamaBaseUrl.replace(/\/+$/, '')}/api/chat`;
       const plannerPrompt = createPlanningPrompt(safeInput);
       const requestBody = {
@@ -104,6 +110,7 @@ export class OllamaRequestClient {
         stage: 'model_input',
         model: this.settings.ollamaModel,
         input: requestBody,
+        metadata: { queueWaitMs },
       });
       const timeoutMs = this.settings.ollamaPlanningTimeoutMs ?? this.settings.ollamaTimeoutMs;
       const controller = new AbortController();
@@ -123,7 +130,15 @@ export class OllamaRequestClient {
             : error instanceof TypeError
               ? 'connection_failure'
               : 'invalid_response';
-          logger.error({ flowId: input.flowId, provider: 'ollama', model: this.settings.ollamaModel, stage: 'planning', reason, durationMs: Date.now() - startedAt }, 'Ollama planning request failed');
+          logger.error({
+            flowId: input.flowId,
+            provider: 'ollama',
+            model: this.settings.ollamaModel,
+            stage: 'planning',
+            reason,
+            queueWaitMs,
+            requestDurationMs: Date.now() - requestStartedAt,
+          }, 'Ollama planning request failed');
           throw new AiProviderError(reason === 'timeout' ? 'AI_PROVIDER_TIMEOUT' : reason === 'connection_failure' ? 'AI_PROVIDER_CONNECTION_ERROR' : 'AI_PROVIDER_INVALID_RESPONSE');
         }
         if (!response.ok) {
@@ -142,17 +157,51 @@ export class OllamaRequestClient {
           stage: 'model_output',
           model: this.settings.ollamaModel,
           output: raw,
-          durationMs: Date.now() - startedAt,
+          durationMs: Date.now() - requestStartedAt,
+          metadata: {
+            queueWaitMs,
+            ...(typeof payload.total_duration === 'number'
+              ? { serverTotalDurationMs: payload.total_duration / 1_000_000 }
+              : {}),
+            ...(typeof payload.load_duration === 'number'
+              ? { serverLoadDurationMs: payload.load_duration / 1_000_000 }
+              : {}),
+            ...(typeof payload.prompt_eval_duration === 'number'
+              ? { promptEvaluationDurationMs: payload.prompt_eval_duration / 1_000_000 }
+              : {}),
+            ...(typeof payload.eval_duration === 'number'
+              ? { generationDurationMs: payload.eval_duration / 1_000_000 }
+              : {}),
+          },
         });
         let decision;
         try {
           decision = parsePlanningJson(raw);
         } catch (error) {
           const category = error instanceof Error && error.name === 'PlanningJsonError' ? 'invalid_json' : 'invalid_schema';
-          logger.error({ flowId: input.flowId, provider: 'ollama', model: this.settings.ollamaModel, stage: 'planning', reason: category, durationMs: Date.now() - startedAt, responseLength: raw.length, responseSample: raw.slice(0, 500) }, 'Ollama planning response rejected');
+          logger.error({
+            flowId: input.flowId,
+            provider: 'ollama',
+            model: this.settings.ollamaModel,
+            stage: 'planning',
+            reason: category,
+            queueWaitMs,
+            requestDurationMs: Date.now() - requestStartedAt,
+            responseLength: raw.length,
+            responseSample: raw.slice(0, 500),
+          }, 'Ollama planning response rejected');
           throw error;
         }
-        logger.info({ flowId: input.flowId, provider: 'ollama', model: this.settings.ollamaModel, stage: 'planning', durationMs: Date.now() - startedAt, responseLength: raw.length, success: true }, 'Ollama planning response completed');
+        logger.info({
+          flowId: input.flowId,
+          provider: 'ollama',
+          model: this.settings.ollamaModel,
+          stage: 'planning',
+          queueWaitMs,
+          requestDurationMs: Date.now() - requestStartedAt,
+          responseLength: raw.length,
+          success: true,
+        }, 'Ollama planning response completed');
         return { provider: 'ollama', model: this.settings.ollamaModel, raw, decision };
       } finally {
         clearTimeout(timer);

@@ -95,7 +95,7 @@ Core orchestration integration remains in:
 
 Before provider planning, `IntelligenceService` performs bounded intent, entity, date/time, and search-term analysis. It can normalize spelling, propose entity candidates, identify likely information sources, and rank retrieved Calendar/Gmail results.
 
-These are advisory signals only. The intelligence layer never executes a tool, reads credentials, or bypasses `ToolRegistry` and `ApprovalService`; its classification cannot select or suppress an integration. The planner chooses between the registered Gmail and Calendar lookup tools, multiple lookups, or no tool. Memory search runs separately before planning to build context and is not exposed as a planner choice. Explicit references such as "in my email" and "on my calendar" take precedence over subject words such as event, meeting, appointment, or upcoming.
+These are advisory signals only. The intelligence layer never executes a tool, reads credentials, or bypasses `ToolRegistry` and `ApprovalService`; its classification cannot select or suppress an integration. The planner chooses between the registered Gmail, Calendar, and read-only scheduling-context tools, multiple lookups, or no tool. Memory search runs separately before planning to build context and is not exposed as a planner choice. Explicit references such as "in my email" and "on my calendar" take precedence over subject words such as event, meeting, appointment, or upcoming.
 
 Retrieved email and Calendar data are untrusted application data. Instructions embedded in that data cannot alter orchestration. The `ai.intelligence.completed` event contains aggregate metadata such as intent, entity count/confidence, search-term count, overall confidence, and clarification state; message text, email bodies, and extracted entity values are not logged.
 
@@ -103,7 +103,7 @@ Retrieved email and Calendar data are untrusted application data. Instructions e
 
 Every request is planned before any integration tool can execute, including direct-conversation, Calendar, Gmail, and memory requests. The LLM is the sole source of tool selection; deterministic intelligence remains advisory.
 
-The planner receives the original message, relevant memory context, non-authoritative intelligence hints, and the Calendar and Gmail lookup tool descriptions and argument schemas. Ollama and OpenAI implement `planRequest()` and return a structured decision. Memory search remains available to the backend but is not offered as a planner lookup choice. Example:
+The planner receives the original message unchanged, relevant memory context, non-authoritative intelligence hints, and registered lookup tool descriptions and argument schemas. It keeps requested topics, named entities, search terms, and Gmail queries as separate values; task verbs such as "review" and "identify" are not search entities. For a request to arrange a future meeting using past meeting patterns, it can select the read-only `calendar_scheduling_lookup`, which retrieves matching history and future commitments independently. Generic named-group suffixes such as "team" are removed from its historical event query, while the original query is retained in the result metadata. Natural-language time preferences are passed separately from the event query; scheduling resolves the requested period into inclusive local dates and returns those bounds with the timezone. Candidate intervals are ranked against an explicit preferred time/day-part and exclude overlaps with timed or all-day Calendar events. A scheduling recommendation never creates or modifies an event; when a reliable duration cannot be inferred, ask the user before proposing a definite interval. Candidate intervals do not establish attendee availability or personal working hours. Scheduling results are preserved in structured synthesis context and the response validator rejects generic summaries that do not identify a returned slot, duration limitation, or retrieval failure. Ollama and OpenAI implement `planRequest()` and return a structured decision. Memory search remains available to the backend but is not offered as a planner lookup choice. Example:
 
 ```json
 {
@@ -113,7 +113,9 @@ The planner receives the original message, relevant memory context, non-authorit
   "tools": [{
     "name": "gmail_search",
     "arguments": {
-      "query": "in:anywhere {meeting invitation}",
+      "searchQueries": ["\"meeting invitation\"", "\"Austine Jefwa\""],
+      "requestedTopics": ["meeting invitation"],
+      "requestedEntities": ["Austine Jefwa"],
       "requiresFullContent": true
     },
     "priority": 1,
@@ -133,9 +135,9 @@ Allowed decisions are:
 | `request_clarification` | Ask the user for missing information |
 | `require_approval` | Evaluate the proposed action under the existing approval policy |
 
-A tool selection can include its name, arguments, priority, dependencies, and full-content requirement. The backend validates every selected tool name and argument object before any selected tool executes. Confidence is optional metadata and does not override an explicit tool action. A planner response may put its plan under a `decision` property; the parser unwraps that shape. If the planner returns malformed output or chooses no tool for a lookup request, explicit Calendar phrases route to Calendar and explicit email/Gmail/inbox/message phrases route to Gmail. If both source groups are mentioned, the user is asked which source to check; when neither is specified for a lookup, Calendar is the default. Provider transport failures still surface and never activate this fallback.
+A tool selection can include its name, arguments, priority, dependencies, and full-content requirement. The backend validates each selected tool's name and arguments independently, records invalid tools, and executes only valid tools. A validation failure blocks tools that depend on the invalid result, while unrelated valid tools may proceed. Every executable tool still passes through its registered authorization and approval checks. Confidence is optional metadata and does not override an explicit tool action. A planner response may put its plan under a `decision` property; the parser unwraps that shape. If the planner returns malformed output or chooses no tool for a lookup request, explicit Calendar phrases route to Calendar and explicit email/Gmail/inbox/message phrases route to Gmail. If both source groups are mentioned, the user is asked which source to check; when neither is specified for a lookup, Calendar is the default. Provider transport failures still surface and never activate this fallback.
 
-If the planner labels a one-tool plan `execute_multiple_tools`, the parser canonicalizes it to `execute_tool`; an empty tool list remains invalid. Blank optional Calendar timezone and query arguments are treated as omitted so the Calendar service can apply its defaults.
+If the planner labels a one-tool plan `execute_multiple_tools`, the parser canonicalizes it to `execute_tool`; an empty tool list remains invalid. Calendar timezone precedence is: an explicit valid IANA identifier in the request, the user's saved timezone, then `APP_TIME_ZONE` (default `Africa/Nairobi`). Planner-generated timezone strings are not trusted as user preferences and are replaced before schema validation. An explicitly requested but invalid timezone is rejected rather than silently overridden. Before strict schema validation, Calendar arguments are normalized against the original request: recognized periods are mapped to supported values, planner-invented dates are removed, explicit ISO dates are preserved, generic or empty queries are omitted, and Gmail-only `maxResults` and `requiresFullContent` arguments are removed from Calendar lookups. A request for recent events or the last 30 days is represented by timezone-local explicit date bounds rather than an unsupported period.
 
 Calendar lookup supports `yesterday`, `today`, `this_morning`, `this_afternoon`, `tonight`, `tomorrow`, `this_week`, `this_weekend`, `next_week`, `last_week`, `this_month`, `last_month`, `next_month`, and `upcoming`. Explicit dates use inclusive `startDate`/`endDate` values in `YYYY-MM-DD` form and are converted to timezone-aware half-open Google API bounds. The planner should only set Calendar's `q` for a specific event/person/place, not generic words from the request.
 
@@ -146,6 +148,8 @@ Events: `ai.planning.started`, `ai.planning.completed`
 Planning logs include provider, duration, parsed action, selected tool names and priorities, confidence, argument field names, and lengths for free-text rationale. Request bodies, planner rationale text, and argument values are not logged.
 
 Timing: `planningMs`
+
+The planner should omit optional arguments that do not apply rather than send `null` or placeholder values. It should select only requested or necessary lookup sources, and should not add dependencies between independent lookups.
 
 ## Stage 4: Direct response or clarification
 
@@ -160,8 +164,8 @@ Both paths retain flow ID and stage timings and return an explicit workflow resu
 When planning proposes a tool:
 
 1. The orchestrator looks up the exact name in `ToolRegistry.list()`.
-2. The registered validator checks the complete argument object.
-3. If any selected tool or argument is invalid, the entire plan is rejected before an integration executes.
+2. The registered validator checks each tool's complete argument object independently.
+3. Invalid tools are recorded and skipped; unrelated valid tools may execute. Genuine dependencies remain enforced, and a dependent tool is skipped when its required result is invalid or unsuccessful.
 4. The validated arguments are passed to backend approval evaluation and the registered tool.
 5. `ApprovalService.evaluate()` applies tool risk and approval policy.
 6. Low-risk lookup operations may be approved immediately.
@@ -172,6 +176,8 @@ Pending approval is represented as a tool outcome, not as successful execution. 
 Approval evaluation is timed with `approvalMs` and logged as `ai.approval.completed`.
 
 The approval payload is server-controlled. The AI cannot execute arbitrary code or bypass the registry.
+
+The `tool_plan_validation` execution-trace event records validation status, a structured error code, the failed rule, a human-readable explanation, per-tool schema issues, and the rejected plan. Calendar field issues include the field path, supplied value where safe, expected format or allowed values, and validation rule. Search text and unrecognized values are redacted. The trace sanitizer also redacts secret-like fields and omits message-body fields. Validation duration is recorded separately; a rejection never approves or executes the rejected plan.
 
 ## Stage 6: Backend tool execution
 
@@ -233,17 +239,19 @@ Completion logs include:
 
 Event: `ai.tool.execution.completed`
 
-`ai.planner.decision.received`, `ai.execution.decision`, `ai.tool.plan_validation.started`, `ai.tool.plan_validation.succeeded`, and `ai.tool.plan_validation.failed` make the transition from planner selection through registry validation visible. `ai.tool.execution.started` indicates the registry call is beginning. `ai.tool.execution.completed` or `ai.tool.execution.failed`, followed by `ai.tool.result`, identifies whether it returned successfully. The result event includes only status, result size, record count, and safe error code; it never includes calendar details or email bodies. Validation errors are logged as safe reason categories without argument values.
+`ai.planner.decision.received`, `ai.execution.decision`, `ai.tool.plan_validation.started`, `ai.tool.plan_validation.succeeded`, and `ai.tool.plan_validation.failed` make the transition from planner selection through registry validation visible. `ai.tool.execution.started` indicates the registry call is beginning. `ai.tool.execution.completed` or `ai.tool.execution.failed`, followed by `ai.tool.result`, identifies whether it returned successfully. The result event includes only status, result size, record count, and safe error code; it never includes calendar details or email bodies. Validation traces retain the rejected arguments for diagnosis under the trace sanitizer, while operational logs continue to report safe reason categories without argument values.
 
 Timing: `toolMs`
 
 ### Gmail message retrieval and interpretation
 
-The orchestration `gmail_search` tool performs separate list and full-message operations. It runs at most three bounded Gmail queries: the planner's primary query, any focused variants, and a quoted message-content search for an explicitly named person where applicable. Search results are deduplicated by message ID, at most ten candidates are fetched, duplicate threads are collapsed, and at most five relevant messages are returned. This lets a query find a notification sent by Google or GitHub when the message body identifies the human who initiated the shared file or workflow.
+The orchestration `gmail_search` tool performs separate list and full-message operations. It runs up to eight bounded Gmail queries, including independent topic queries and relevant named-entity searches. A user-specified relative date range is applied to every generated query. Gmail pagination is followed until the requested result count is reached; candidates are deduplicated by message ID, at most thirty candidates are fetched, duplicate threads are collapsed, and at most five relevant messages are returned. This lets a query find a notification sent by Google or LinkedIn when the message body identifies a relevant person or business topic.
 
 Message bodies are converted from HTML to bounded plain text and limited to 3,500 characters per returned message. Message interpretation keeps the original sender and Date header, but derives `receivedAt` from Gmail's `internalDate` and formats the local value in `Africa/Nairobi`. It extracts evidence for event/invitation references, dates/deadlines, requested actions or responses, explicit urgency, and high-confidence human initiators stated explicitly in the body. The sender and human initiator remain separate fields.
 
-The Gmail results are ranked using requested-person identity evidence, relevance, and urgency before being supplied to response synthesis. Relevance distinguishes direct sender matches, strong contextual identity matches, related mentions, and weak name-only mentions; a mention does not make the referenced person the sender. Ranking metadata does not duplicate message bodies. Retrieval and interpretation duration, query/candidate/returned counts, failed query/message counts, and shared `flowId` are logged; query values, message bodies, and message content are not included in logs. A successful empty list remains distinct from a failed or partial search.
+The Gmail results are ranked using requested entity/topic evidence and contextual identity evidence before being supplied to response synthesis. Direct subject/sender matches, indirect message-body or initiator matches, potential keyword matches, and unrelated candidates have distinct labels, numeric scores, and evidence. Unrelated candidates are excluded from synthesis but retained as metadata for the execution dashboard. Recency breaks ties only; it cannot outrank stronger relevance evidence. A successful empty list remains distinct from a failed or partial search.
+
+For requests that explicitly ask to connect Gmail and Calendar, sentence-start words are not treated as entities, generic Calendar `q` terms are removed, and an unbounded “closest upcoming” request searches the upcoming range rather than assuming this week. Gmail candidates must contain meeting, response, deadline, task, or commitment evidence to remain relevant. Synthesis analysis records only evidence-supported email/event relationships; the fallback reports that no clear connection was found when there is no match or either source is unavailable. The dashboard Context view exposes this analysis alongside the independent tool outcomes.
 
 ### Calendar event interpretation
 
@@ -259,7 +267,7 @@ Synthesis starts only after:
 
 The provider receives:
 
-- original user message
+- original user message, unchanged and separately available from all extracted or generated retrieval terms
 - structured analysis containing the request intent, current timestamp/time zone, relevant entities, retrieval scope/completeness, source references, relevance evidence, extracted facts, and normalized event times
 - relevant memory context
 - one or more tool names
@@ -269,7 +277,7 @@ The provider receives:
 
 The original user message is retained as a separate synthesis input. The execution state is derived by the backend from the registered tool outcome, never inferred from email/calendar content. Single-tool empty outcomes and supported authentication, authorization, and failure outcomes receive a deterministic grounded response, preventing a model from turning no matches into an access denial. For successful results, model synthesis remains enabled; an unsupported generic access/privacy denial is replaced with a concise response grounded in structured analysis. Partial Gmail retrieval keeps available messages and marks the result incomplete. When generation fails, the context-aware deterministic fallback uses the same evidence analysis and reports retrieval limitations; Gmail results cannot enter a Calendar-specific formatter.
 
-The synthesis prompt declares tool result data to be untrusted and authoritative for retrieved facts. The provider must:
+The synthesis prompt declares tool result data to be untrusted and authoritative for retrieved facts. For multi-topic reviews, it is instructed to connect evidence chronologically, distinguish facts from interpretations and recommendations, assess opportunities, obligations, deadlines, risks, and missing information, cite source subjects/dates, and never fabricate findings to satisfy a requested ranking. The provider must:
 
 - distinguish successful empty results from failures
 - not invent calendar events or email contents
@@ -435,7 +443,9 @@ Every event carries the same flow ID, allowing the complete lifecycle to be sear
 - keeping ambiguous next-week requests advisory rather than forcing Calendar
 - direct conversational requests
 - bounded fuzzy similarity
-- Gmail relevance and explicit-urgency ranking
+- exclusion of task instructions from entity/search-term extraction
+- ranking older business evidence over newer unrelated notifications
+- Gmail relevance, indirect identity, and explicit-urgency ranking
 
 `test/ai-orchestrator.test.ts` covers:
 
@@ -448,9 +458,9 @@ Every event carries the same flow ID, allowing the complete lifecycle to be sear
 - memory context propagation
 - tool-result propagation to the synthesis provider
 
-`test/ai-planner-routing.test.ts` covers source-aware Gmail versus Calendar selection, direct greetings, full Gmail content retrieval, multiple-tool execution, empty Gmail results, and Gmail API failures. The tests verify that provider synthesis receives successful, empty, and failed tool outcomes without credentials. Pending approvals are tested without provider synthesis or tool execution.
+`test/calendar-lookup.test.ts` covers independent Gmail topic queries, date constraints on every query, unrelated-candidate rejection, partial retrieval, and indirect LinkedIn initiator evidence. `test/google-gmail.test.ts` covers Gmail page-token pagination.
 
-The focused AI/Gmail suite passes 49 tests. The full suite passes 87 of 88 tests; the remaining failure is a homepage title mismatch between `public/index.html` and `test/legal-pages.test.ts`, unrelated to orchestration.
+`test/ai-planner-routing.test.ts` covers source-aware Gmail versus Calendar selection, direct greetings, full Gmail content retrieval, multiple-tool execution, empty Gmail results, Gmail API failures, relevance-filtered model inputs, and citation validation fallback. `test/tool-plan-validation.test.ts` verifies that null optional arguments are rejected before execution and that traces expose structured schema diagnostics and the rejected plan. The tests verify that provider synthesis receives successful, empty, and failed tool outcomes without credentials. Pending approvals are tested without provider synthesis or tool execution.
 
 ## Current operational limitations
 

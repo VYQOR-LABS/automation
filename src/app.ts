@@ -1,8 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { type FastifyInstance, type FastifyReply } from 'fastify';
+import { eq } from 'drizzle-orm';
 import fastifyStatic from '@fastify/static';
 import { config } from './config.js';
+import { db } from './db/client.js';
+import { users } from './db/schema.js';
 import { AiOrchestrator } from './modules/ai/orchestrator.js';
 import { createAiProvider } from './modules/ai/provider.factory.js';
 import { GoogleAuthService } from './modules/google/google.service.js';
@@ -68,6 +71,7 @@ export async function buildApp(
     whatsappWebhookSecret?: string;
     whatsappVerifyToken?: string;
     ownerUserIdResolver?: () => Promise<string>;
+    userTimeZoneResolver?: (userId: string) => Promise<string | undefined>;
   } = {},
 ) {
   const app = await createHttpServer();
@@ -115,6 +119,13 @@ export async function buildApp(
     toolRegistry,
     approvalService,
     aiProvider,
+    resolveUserTimeZone: dependencies.userTimeZoneResolver ?? (async (userId) => {
+      const [user] = await db.select({ timeZone: users.timezone })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      return user?.timeZone ?? undefined;
+    }),
     whatsappService,
     executionTrace,
   });

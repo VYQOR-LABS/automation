@@ -1,6 +1,14 @@
 import { logger } from '../lib/logger.js';
 import { z } from 'zod';
+import { config } from '../config.js';
 import { interpretCalendarEvent } from '../modules/google/calendar/event-interpreter.js';
+import {
+  analyzeCalendarSchedulingEvents,
+  getSchedulingPeriodDateBounds,
+  normalizeSchedulingQuery,
+  parseSchedulingPreferences,
+  type SchedulingAvailabilityPeriod,
+} from '../modules/google/calendar/scheduling.js';
 import { interpretGmailMessage } from '../modules/google/gmail-result-interpreter.js';
 import type { CalendarService } from '../modules/google/calendar.service.js';
 import type { CalendarLookupPeriod } from '../modules/google/calendar/time-range.js';
@@ -14,31 +22,87 @@ const optionalNonEmptyString = (maxLength: number) => z.preprocess(
   (value) => typeof value === 'string' && !value.trim() ? undefined : value,
   z.string().trim().min(1).max(maxLength).optional(),
 );
+function getRequestedRecency(message: string) {
+  const dayRange = /\b(?:last|past)\s+(\d{1,3})\s+days?\b/i.exec(message);
+  if (dayRange) return `newer_than:${Number(dayRange[1])}d`;
+  const weekRange = /\b(?:last|past)\s+(\d{1,2})\s+weeks?\b/i.exec(message);
+  if (weekRange) return `newer_than:${Number(weekRange[1]) * 7}d`;
+  const monthRange = /\b(?:last|past)\s+(\d{1,2})\s+months?\b/i.exec(message);
+  if (monthRange) return `newer_than:${Number(monthRange[1])}m`;
+  if (/\b(?:last|past)\s+month\b/i.test(message)) return 'newer_than:1m';
+  if (/\b(recent|recently|lately)\b/i.test(message)) return 'newer_than:30d';
+  return undefined;
+}
 
 function createGmailSearchQueries(input: Record<string, unknown>) {
+  const maxQueries = 8;
   const queries: string[] = [];
+  const message = typeof input.message === 'string' ? input.message : '';
+  const extracted = new IntelligenceService().understand(message);
+  const primaryQuery = typeof input.query === 'string' ? input.query.trim() : '';
+  const searchQueries = Array.isArray(input.searchQueries) ? input.searchQueries : [];
+  const plannerRecency = [primaryQuery, ...searchQueries]
+    .map((query) => typeof query === 'string'
+      ? /\bnewer_than:\d+[dmy]\b/i.exec(query)?.[0]
+      : undefined)
+    .find(Boolean);
+  const requestedRecency = getRequestedRecency(message) ?? plannerRecency;
   const addQuery = (value: unknown) => {
     if (typeof value !== 'string') return;
-    const query = value.trim().slice(0, 500);
+    let query = value.trim().slice(0, 500);
+    if (!query) return;
+    const searchableWords = query
+      .replace(/\b[a-z_]+:[^\s]+/gi, ' ')
+      .match(/[a-z][a-z0-9]*/gi) ?? [];
+    const instructionWords = new Set([
+      'review', 'analyze', 'analyse', 'identify', 'summarize', 'summarise',
+      'explain', 'rank', 'highlight', 'connect', 'related', 'important',
+      'findings', 'messages', 'message', 'emails', 'email', 'notifications',
+      'notification', 'recent', 'last', 'days', 'day', 'from', 'my', 'the',
+      'and', 'or', 'to', 'for', 'in',
+    ]);
+    if (
+      searchableWords.length > 0 &&
+      searchableWords.every((word) => instructionWords.has(word.toLowerCase()))
+    ) return;
+    if (requestedRecency) {
+      query = query.replace(/\bnewer_than:\d+[dmy]\b/gi, '').trim();
+      query = [query, requestedRecency].filter(Boolean).join(' ');
+    }
     if (query && !queries.some((existing) => existing.toLowerCase() === query.toLowerCase())) {
-      queries.push(query);
+      queries.push(query.slice(0, 500));
     }
   };
-  const message = typeof input.message === 'string' ? input.message.toLowerCase() : '';
-  const primaryQuery = typeof input.query === 'string' ? input.query.trim() : '';
+  for (const query of searchQueries) {
+    addQuery(query);
+    if (queries.length >= maxQueries) return queries;
+  }
+  const requestedTopics = Array.isArray(input.requestedTopics)
+    ? input.requestedTopics.filter((topic): topic is string => typeof topic === 'string')
+      .map((topic) => topic.trim())
+      .filter(Boolean)
+      .slice(0, maxQueries)
+    : [];
+  const requestedEntities = Array.isArray(input.requestedEntities)
+    ? input.requestedEntities.filter((entity): entity is string => typeof entity === 'string')
+      .map((entity) => entity.trim())
+      .filter(Boolean)
+      .slice(0, maxQueries)
+    : extracted.entities
+      .filter(({ kind }) => kind !== 'date' && kind !== 'location')
+      .map(({ resolved, original }) => resolved ?? original)
+      .slice(0, maxQueries);
+  for (const topic of [...requestedTopics, ...requestedEntities]) {
+    addQuery(`"${topic.replace(/["\\]/g, ' ')}"`);
+    if (queries.length >= maxQueries) return queries;
+  }
   addQuery(primaryQuery);
-  const searchQueries = Array.isArray(input.searchQueries) ? input.searchQueries : [];
-  if (searchQueries[0]) addQuery(searchQueries[0]);
-  const explicitRecency = [primaryQuery, ...searchQueries]
-    .map((query) => typeof query === 'string' ? /\bnewer_than:\d+[dmy]\b/i.exec(query)?.[0] : undefined)
-    .find(Boolean);
-  const recentRequest = /\b(recent|recently|lately)\b/.test(message);
-  const recencyOperator = explicitRecency ?? (recentRequest ? 'newer_than:30d' : '');
+  if (queries.length >= maxQueries) return queries;
 
   const requestedPerson = [
     /\bfrom\s+(.+?)(?=\s+(?:and|about|with|regarding|recently|today|yesterday|last|this|tell|find|search|check|look|show)\b|[?.!,]|$)/,
     /\b(?:did|has|have)\s+(.+?)\s+(?:send|email|share|invite|write)\b/,
-  ].map((pattern) => pattern.exec(message)?.[1]?.trim().replace(/\s+/g, ' '))
+  ].map((pattern) => pattern.exec(message.toLowerCase())?.[1]?.trim().replace(/\s+/g, ' '))
     .find((value) => value &&
       value.length <= 80 &&
       value.split(' ').length <= 4 &&
@@ -46,20 +110,21 @@ function createGmailSearchQueries(input: Record<string, unknown>) {
         ['anyone', 'person', 'sender', 'somebody', 'someone', 'this', 'user'].includes(word)));
   if (requestedPerson) {
     const safeName = requestedPerson.replace(/["\\]/g, ' ').replace(/\s+/g, ' ').trim();
-    addQuery([`"${safeName}"`, recencyOperator].filter(Boolean).join(' '));
+    addQuery(`"${safeName}"`);
+    if (queries.length >= maxQueries) return queries;
   }
-  for (const query of searchQueries.slice(1)) addQuery(query);
-
-  if (Array.isArray(input.searchTerms)) {
-    const terms = input.searchTerms
+  {
+    const terms = (Array.isArray(input.searchTerms)
+      ? input.searchTerms
+      : extracted.searchTerms)
       .filter((term): term is string => typeof term === 'string')
       .map((term) => term.trim().replace(/[\r\n"]/g, ' '))
       .filter(Boolean)
       .slice(0, 8);
-    addQuery(terms.join(' '));
+    if (terms.length > 0) addQuery(terms.map((term) => `"${term}"`).join(' OR '));
   }
-  if (!queries.length) addQuery(message || 'in:inbox');
-  return queries.slice(0, 3);
+  if (!queries.length) addQuery('in:anywhere');
+  return queries.slice(0, maxQueries);
 }
 
 export function registerAppTools(
@@ -176,7 +241,7 @@ export function registerAppTools(
       const period = typeof input.period === 'string'
         ? input.period as CalendarLookupPeriod
         : fallbackPeriod;
-      const timeZone = typeof input.timeZone === 'string' ? input.timeZone : 'Africa/Nairobi';
+      const timeZone = typeof input.timeZone === 'string' ? input.timeZone : config.appTimeZone;
       const mentionedDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)].map(([date]) => date);
       const startDate = typeof input.startDate === 'string' ? input.startDate : mentionedDates[0];
       const endDate = typeof input.endDate === 'string' ? input.endDate : mentionedDates[1];
@@ -232,6 +297,149 @@ export function registerAppTools(
     },
   });
   toolRegistry.register({
+    name: 'calendar_scheduling_lookup',
+    description: 'Read matching historical calendar meetings and next-week commitments to suggest conflict-free candidate times; never creates or modifies events.',
+    risk: 'low',
+    parameters: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', minLength: 1, maxLength: 200 },
+        timeZone: { type: 'string', minLength: 1, maxLength: 100 },
+        period: {
+          type: 'string',
+          enum: ['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month'],
+        },
+        preferenceText: { type: 'string', maxLength: 500 },
+        preferredTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
+        dayPart: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
+      },
+      required: ['q'],
+      additionalProperties: false,
+    },
+    validateInput: (input) => z.object({
+      q: z.string().trim().min(1).max(200),
+      timeZone: optionalNonEmptyString(100),
+      period: z.enum(['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month']).optional(),
+      preferenceText: z.string().max(500).optional(),
+      preferredTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+      dayPart: z.enum(['morning', 'afternoon', 'evening']).optional(),
+    }).strict().superRefine((value, context) => {
+      if (!value.timeZone) return;
+      try {
+        new Intl.DateTimeFormat('en', { timeZone: value.timeZone }).format(new Date());
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        context.addIssue({ code: 'custom', path: ['timeZone'], message: 'Invalid time zone.' });
+      }
+    }).parse(input),
+    execute: async (input) => {
+      const timeZone = typeof input.timeZone === 'string'
+        ? input.timeZone
+        : config.appTimeZone;
+      const now = new Date();
+      const today = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now);
+      const dateValues = Object.fromEntries(today.map(({ type, value }) => [type, value]));
+      const historicalEndDate = `${dateValues.year}-${dateValues.month}-${dateValues.day}`;
+      const query = String(input.q);
+      const normalizedQuery = normalizeSchedulingQuery(query);
+      const period = (input.period ?? 'next_week') as SchedulingAvailabilityPeriod;
+      const periodBounds = getSchedulingPeriodDateBounds(period, timeZone, now);
+      const extractedPreferences = parseSchedulingPreferences(String(input.preferenceText ?? ''));
+      const dayPart: 'morning' | 'afternoon' | 'evening' | undefined =
+        input.dayPart === 'morning'
+        ? 'morning'
+        : input.dayPart === 'afternoon'
+          ? 'afternoon'
+          : input.dayPart === 'evening'
+            ? 'evening'
+            : undefined;
+      const preferences = {
+        ...extractedPreferences,
+        ...(typeof input.preferredTime === 'string'
+          ? { preferredTime: input.preferredTime }
+          : {}),
+        ...(dayPart ? { dayPart } : {}),
+      };
+      const settled = await Promise.allSettled([
+        calendarService.listEvents({
+          startDate: '1970-01-01',
+          endDate: historicalEndDate,
+          timeZone,
+          q: normalizedQuery,
+        }, 2500),
+        calendarService.listEvents({
+          ...periodBounds,
+          timeZone,
+        }, 2500),
+      ]);
+      const historical = settled[0]!;
+      const nextWeek = settled[1]!;
+      const branchError = (result: PromiseSettledResult<unknown>) => {
+        if (result.status === 'fulfilled') return undefined;
+        return googleFailure(result.reason, 'calendar_scheduling_lookup').result.error;
+      };
+      const historicalEvents = historical.status === 'fulfilled'
+        ? historical.value
+        : [];
+      const availabilityEvents = nextWeek.status === 'fulfilled'
+        ? nextWeek.value
+        : [];
+      const analysis = analyzeCalendarSchedulingEvents(
+        historicalEvents,
+        availabilityEvents,
+        timeZone,
+        now,
+        period,
+        preferences,
+      );
+      const historicalError = branchError(historical);
+      const nextWeekError = branchError(nextWeek);
+      if (historicalError && nextWeekError) {
+        return {
+          success: false,
+          tool: 'calendar_scheduling_lookup',
+          error: {
+            code: 'CALENDAR_SCHEDULING_LOOKUP_FAILED',
+            message: 'Historical and next-week calendar lookups both failed.',
+            historicalError,
+            nextWeekError,
+          },
+        };
+      }
+      return {
+        success: true,
+        tool: 'calendar_scheduling_lookup',
+        data: {
+          query: {
+            q: query,
+            normalizedQ: normalizedQuery,
+            timeZone,
+            availabilityPeriod: period,
+            historicalStartDate: '1970-01-01',
+            historicalEndDate,
+            availabilityStartDate: periodBounds.startDate,
+            availabilityEndDate: periodBounds.endDate,
+            ...preferences,
+          },
+          retrieval: {
+            historicalStatus: historicalError ? 'failed' : 'completed',
+            historicalError,
+            availabilityStatus: nextWeekError ? 'failed' : 'completed',
+            availabilityError: nextWeekError,
+            partial: Boolean(historicalError || nextWeekError),
+          },
+          ...analysis,
+          ...(nextWeekError ? { candidateSlots: [] } : {}),
+        },
+      };
+    },
+  });
+  toolRegistry.register({
     name: 'gmail_search',
     description: 'Search Gmail messages and retrieve full message content for relevant email candidates.',
     risk: 'low',
@@ -239,8 +447,10 @@ export function registerAppTools(
       type: 'object',
       properties: {
         query: { type: 'string', maxLength: 500, description: 'Gmail search query. Prefer a concise query with relevant search operators.' },
-        searchQueries: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 3, description: 'Optional focused query variants for service notifications or indirect sender identity.' },
+        searchQueries: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 8, description: 'Independent focused Gmail queries, with a separate query for each important topic when needed.' },
         searchTerms: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8 },
+        requestedTopics: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8, description: 'User-requested subjects to use for relevance evaluation.' },
+        requestedEntities: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8, description: 'Named people and organizations explicitly relevant to the request.' },
         maxResults: { type: 'integer', minimum: 1, maximum: 10 },
         requiresFullContent: { type: 'boolean' },
       },
@@ -248,17 +458,37 @@ export function registerAppTools(
     },
     validateInput: (input) => z.object({
       query: z.string().max(500).optional(),
-      searchQueries: z.array(z.string().min(1).max(500)).max(3).optional(),
+      searchQueries: z.array(z.string().min(1).max(500)).max(8).optional(),
       searchTerms: z.array(z.string().min(1).max(100)).max(8).optional(),
+      requestedTopics: z.array(z.string().min(1).max(100)).max(8).optional(),
+      requestedEntities: z.array(z.string().min(1).max(100)).max(8).optional(),
       maxResults: z.number().int().min(1).max(10).optional(),
       requiresFullContent: z.boolean().optional(),
     }).strict().parse(input),
     execute: async (input) => {
       try {
+        const requestMessage = typeof input.message === 'string' ? input.message : '';
+        const intelligence = new IntelligenceService();
+        const decision = intelligence.understand(requestMessage);
         const searchTerms = Array.isArray(input.searchTerms)
           ? input.searchTerms.filter((term): term is string => typeof term === 'string').slice(0, 8)
+          : decision.searchTerms.slice(0, 8);
+        const requestedTopics = Array.isArray(input.requestedTopics)
+          ? input.requestedTopics.filter((topic): topic is string => typeof topic === 'string')
           : [];
-        const queries = createGmailSearchQueries(input);
+        const requestedEntities = Array.isArray(input.requestedEntities)
+          ? input.requestedEntities.filter((entity): entity is string => typeof entity === 'string')
+          : decision.entities
+            .filter(({ kind }) => kind !== 'date' && kind !== 'location')
+            .map(({ resolved, original }) => resolved ?? original);
+        const queries = createGmailSearchQueries({
+          ...input,
+          searchTerms,
+          requestedEntities,
+        });
+        const senderAddresses = queries.flatMap((query) =>
+          [...query.matchAll(/\bfrom:([^\s]+)/gi)].map((match) => match[1] ?? ''));
+        const relevanceEntities = [...new Set([...requestedEntities, ...senderAddresses])];
         const maxResults = typeof input.maxResults === 'number' ? input.maxResults : 5;
         const retrievalStartedAt = process.hrtime.bigint();
         logger.info({
@@ -277,12 +507,20 @@ export function registerAppTools(
           (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof gmailService.listMessages>>> =>
             result.status === 'fulfilled',
         );
+        const failedQueries = searches.flatMap((result, index) =>
+          result.status === 'rejected'
+            ? [{
+                query: queries[index],
+                errorName: result.reason instanceof Error ? result.reason.name : 'UnknownError',
+              }]
+            : []);
         if (successfulSearches.length === 0 && searchFailures.length > 0) {
           throw searchFailures[0]!.reason;
         }
         const uniqueMatches = new Map<string, { id: string; threadId?: string | null }>();
         const resultsByQuery = successfulSearches.map(({ value }) => value);
-        for (let index = 0; index < maxResults && uniqueMatches.size < 10; index += 1) {
+        const maxCandidates = 30;
+        for (let index = 0; index < maxResults && uniqueMatches.size < maxCandidates; index += 1) {
           for (const matches of resultsByQuery) {
             const match = matches[index];
             if (match && typeof match.id === 'string' && match.id.length > 0) {
@@ -291,7 +529,7 @@ export function registerAppTools(
                 ...(typeof match.threadId === 'string' ? { threadId: match.threadId } : {}),
               });
             }
-            if (uniqueMatches.size >= 10) break;
+            if (uniqueMatches.size >= maxCandidates) break;
           }
         }
         logger.info({
@@ -304,7 +542,7 @@ export function registerAppTools(
         const candidates = [...uniqueMatches.values()]
           .filter((match): match is typeof match & { id: string } =>
             typeof match.id === 'string' && match.id.length > 0)
-          .slice(0, 10);
+          .slice(0, maxCandidates);
         const messageRetrievals = await Promise.allSettled(candidates.map(({ id }) =>
           gmailService.getMessage(id)));
         const rejectedRetrievals = messageRetrievals.filter(
@@ -334,11 +572,14 @@ export function registerAppTools(
         const interpreted = messages.map((message) => interpretGmailMessage(message));
         const interpretationDurationMs =
           Number(process.hrtime.bigint() - interpretationStartedAt) / 1_000_000;
-        const intelligence = new IntelligenceService();
-        const decision = intelligence.understand(typeof input.message === 'string' ? input.message : '');
-        const rankedCandidates = intelligence.rankGmailResults(interpreted, decision);
+        const rankedCandidates = intelligence.rankGmailResults(
+          interpreted,
+          decision,
+          requestedTopics,
+          relevanceEntities,
+        );
         const seenThreads = new Set<string>();
-        const ranked = rankedCandidates.filter(({ value }, index) => {
+        const distinctCandidates = rankedCandidates.filter(({ value }, index) => {
           if (!value || typeof value !== 'object') return true;
           const message = value as Record<string, unknown>;
           const threadId = typeof message.threadId === 'string' ? message.threadId : undefined;
@@ -347,7 +588,38 @@ export function registerAppTools(
           if (seenThreads.has(key)) return false;
           seenThreads.add(key);
           return true;
-        }).slice(0, 5);
+        });
+        const relevantCandidates = distinctCandidates.filter(({ relevance }) =>
+          relevance !== 'unrelated');
+        const ranked = relevantCandidates.slice(0, 5);
+        const rejectedCount = distinctCandidates
+          .filter(({ relevance }) => relevance === 'unrelated').length;
+        const toRankingRecord = (match: (typeof distinctCandidates)[number]) => {
+          const message = match.value && typeof match.value === 'object'
+            ? match.value as Record<string, unknown>
+            : {};
+          const relevance = match.relevance ?? 'unrelated';
+          return {
+            id: message.id,
+            threadId: message.threadId,
+            from: message.from,
+            subject: message.subject,
+            date: message.receivedAt && typeof message.receivedAt === 'object'
+              ? (message.receivedAt as { iso?: unknown }).iso
+              : message.date,
+            relevanceScore: match.score,
+            relevance,
+            classification: relevance === 'direct_match'
+              ? 'directly_relevant'
+              : relevance === 'strong_contextual_match'
+                ? 'indirectly_relevant'
+                : relevance === 'unrelated'
+                  ? 'unrelated'
+                  : 'potentially_relevant',
+            evidence: match.evidence,
+          };
+        };
+        const candidateRankings = distinctCandidates.map(toRankingRecord);
         const partial = failedMessageCount > 0 || searchFailures.length > 0;
         const totalMs = Number(process.hrtime.bigint() - retrievalStartedAt) / 1_000_000;
         logger.info({
@@ -376,8 +648,12 @@ export function registerAppTools(
               queryCount: queries.length,
               searchQueries: queries,
               searchTerms,
+              requestedTopics,
+              requestedEntities: relevanceEntities,
               failedQueryCount: searchFailures.length,
+              failedQueries,
               candidateCount: uniqueMatches.size,
+              rejectedCount,
               messageCount: ranked.length,
               fullBodyCount: ranked.filter((match) =>
                 Boolean(match.value && typeof match.value === 'object' &&
@@ -388,18 +664,7 @@ export function registerAppTools(
               durationMs: totalMs,
               interpretationDurationMs,
             },
-            rankedMatches: ranked.map((match) => {
-              const message = match.value && typeof match.value === 'object'
-                ? match.value as Record<string, unknown>
-                : {};
-              return {
-                id: message.id,
-                threadId: message.threadId,
-                score: match.score,
-                relevance: match.relevance ?? 'unrelated',
-                evidence: match.evidence,
-              };
-            }),
+            rankedMatches: candidateRankings,
           },
         };
       } catch (error) {

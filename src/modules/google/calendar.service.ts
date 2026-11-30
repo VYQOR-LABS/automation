@@ -177,7 +177,7 @@ export class CalendarService {
             calendarId: 'primary',
             timeMin,
             ...(timeMax ? { timeMax } : {}),
-            timeZone: options.timeZone ?? 'Africa/Nairobi',
+            timeZone: options.timeZone ?? config.appTimeZone,
             ...(options.q ? { q: options.q } : {}),
             singleEvents: true,
             orderBy: 'startTime',

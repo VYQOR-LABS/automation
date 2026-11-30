@@ -18,6 +18,7 @@ export type OrchestratorDependencies = {
   toolRegistry: ToolRegistry;
   approvalService: ApprovalService;
   aiProvider: AiProvider;
+  resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
   whatsappService?: { sendTextMessage(to: string, text: string): Promise<unknown> };
   executionTrace?: ExecutionTraceService;
 };
