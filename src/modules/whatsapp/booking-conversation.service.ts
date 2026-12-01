@@ -1,0 +1,942 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { calendar_v3 } from 'googleapis';
+import { z } from 'zod';
+import { config } from '../../config.js';
+import { logger } from '../../lib/logger.js';
+import { getCalendarLookupTimeRange } from '../google/calendar/time-range.js';
+import { extractDurationMinutes } from '../ai/booking-fields.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_HISTORY = 12;
+
+export type BookingStage =
+  | 'IDLE'
+  | 'COLLECTING_INFORMATION'
+  | 'CHECKING_AVAILABILITY'
+  | 'AWAITING_TIME_SELECTION'
+  | 'AWAITING_REQUIRED_DETAILS'
+  | 'AWAITING_CONFIRMATION'
+  | 'BOOKING'
+  | 'BOOKED'
+  | 'FAILED'
+  | 'EXPIRED';
+
+export type BookingSlot = {
+  date: string;
+  time: string;
+  start: string;
+  end: string;
+};
+
+export type BookingConversationState = {
+  intent: 'calendar_scheduling';
+  stage: BookingStage;
+  booking: {
+    id: string;
+    attendee: 'owner';
+    date?: string;
+    timeWindow?: {
+      start: string;
+      end: string;
+      preference?: 'morning' | 'afternoon' | 'evening';
+    };
+    durationMinutes?: number;
+    topic?: string;
+    timezone: string;
+    status: string;
+    selectedSlot?: BookingSlot;
+    eventId?: string;
+  };
+  offeredSlots: BookingSlot[];
+  missingFields: string[];
+  awaitingFields: string[];
+  lastQuestion?: string;
+  history: Array<{ role: 'customer' | 'assistant'; content: string; at: string }>;
+  lastUpdated: string;
+};
+
+export const bookingConversationStateSchema = z.object({
+  intent: z.literal('calendar_scheduling'),
+  stage: z.enum([
+    'IDLE',
+    'COLLECTING_INFORMATION',
+    'CHECKING_AVAILABILITY',
+    'AWAITING_TIME_SELECTION',
+    'AWAITING_REQUIRED_DETAILS',
+    'AWAITING_CONFIRMATION',
+    'BOOKING',
+    'BOOKED',
+    'FAILED',
+    'EXPIRED',
+  ]),
+  booking: z.object({
+    id: z.string().uuid(),
+    attendee: z.literal('owner'),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    timeWindow: z.object({
+      start: z.string().regex(/^\d{2}:\d{2}$/),
+      end: z.string().regex(/^\d{2}:\d{2}$/),
+      preference: z.enum(['morning', 'afternoon', 'evening']).optional(),
+    }).optional(),
+    durationMinutes: z.number().int().positive().max(480).optional(),
+    topic: z.string().max(160).optional(),
+    timezone: z.string().min(1),
+    status: z.string().min(1),
+    selectedSlot: z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      time: z.string().regex(/^\d{2}:\d{2}$/),
+      start: z.string().datetime(),
+      end: z.string().datetime(),
+    }).optional(),
+    eventId: z.string().optional(),
+  }).strict(),
+  offeredSlots: z.array(z.object({
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    time: z.string().regex(/^\d{2}:\d{2}$/),
+    start: z.string().datetime(),
+    end: z.string().datetime(),
+  })).max(3),
+  missingFields: z.array(z.string()),
+  awaitingFields: z.array(z.string()),
+  lastQuestion: z.string().optional(),
+  history: z.array(z.object({
+    role: z.enum(['customer', 'assistant']),
+    content: z.string(),
+    at: z.string().datetime(),
+  })).max(MAX_HISTORY),
+  lastUpdated: z.string().datetime(),
+}).strict();
+
+export type BookingConversationResult = {
+  handled: boolean;
+  response?: string;
+  duplicate?: boolean;
+  pending?: boolean;
+};
+
+export type BookingConversationKey = {
+  ownerUserId: string;
+  senderPhone: string;
+};
+
+export interface BookingConversationRepository {
+  withMessageLock(
+    key: BookingConversationKey,
+    messageId: string | undefined,
+    handler: (
+      state: BookingConversationState | undefined,
+    ) => Promise<{
+      state?: BookingConversationState;
+      result: BookingConversationResult;
+    }>,
+  ): Promise<BookingConversationResult>;
+  withOwnerCalendarLock<T>(ownerUserId: string, operation: () => Promise<T>): Promise<T>;
+}
+
+type CalendarEvent = {
+  start?: string;
+  end?: string;
+  status?: string;
+};
+
+export type BookingCalendar = {
+  listEvents(options: {
+    startDate: string;
+    endDate: string;
+    timeZone: string;
+  }): Promise<CalendarEvent[]>;
+  createEvent(event: calendar_v3.Schema$Event): Promise<calendar_v3.Schema$Event>;
+  getEvent(eventId: string): Promise<calendar_v3.Schema$Event>;
+};
+
+type BookingConversationOptions = {
+  repository: BookingConversationRepository;
+  calendar: BookingCalendar;
+  approval: {
+    evaluate(action: {
+      userId: string;
+      toolName: string;
+      payload: Record<string, unknown>;
+    }): Promise<{ approved: boolean; message?: string }>;
+  };
+  resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
+  now?: () => Date;
+  expirationMs?: number;
+};
+
+function isValidTimeZone(value: string) {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: value }).format(new Date());
+    return true;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return false;
+  }
+}
+
+function localParts(date: Date, timeZone: string) {
+  const values = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date).map(({ type, value }) => [type, value]));
+  return values as Record<'year' | 'month' | 'day' | 'hour' | 'minute', string>;
+}
+
+function localDate(date: Date, timeZone: string) {
+  const parts = localParts(date, timeZone);
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function zonedDateTime(date: string, time: string, timeZone: string) {
+  const [year, month, day] = date.split('-').map(Number);
+  const [hour, minute] = time.split(':').map(Number);
+  const target = Date.UTC(year!, month! - 1, day!, hour!, minute!);
+  let timestamp = target;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const parts = localParts(new Date(timestamp), timeZone);
+    const represented = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+    );
+    timestamp += target - represented;
+  }
+  return new Date(timestamp).toISOString();
+}
+
+function validDate(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const parsed = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  return parsed.toISOString().slice(0, 10) === value;
+}
+
+function nextWeekday(now: Date, timeZone: string, weekday: string, strictlyNext: boolean) {
+  const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const currentDate = localDate(now, timeZone);
+  const [year, month, day] = currentDate.split('-').map(Number);
+  const currentDay = new Date(Date.UTC(year!, month! - 1, day!)).getUTCDay();
+  const targetDay = weekdays.indexOf(weekday.toLowerCase());
+  const distance = (targetDay - currentDay + 7) % 7;
+  const offset = strictlyNext && distance === 0 ? 7 : distance;
+  const result = new Date(Date.UTC(year!, month! - 1, day! + offset));
+  return result.toISOString().slice(0, 10);
+}
+
+function extractDate(message: string, timeZone: string, now: Date) {
+  const explicit = /\b(20\d{2}-\d{2}-\d{2})\b/.exec(message)?.[1];
+  if (explicit && validDate(explicit)) return explicit;
+
+  const monthDate = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?\b/i.exec(message);
+  if (monthDate?.[1] && monthDate[2]) {
+    const monthNames = [
+      'jan', 'feb', 'mar', 'apr', 'may', 'jun',
+      'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
+    ];
+    const month = monthNames.indexOf(monthDate[1].slice(0, 3).toLowerCase()) + 1;
+    let year = monthDate[3] ? Number(monthDate[3]) : Number(localDate(now, timeZone).slice(0, 4));
+    const day = Number(monthDate[2]);
+    let candidate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (!validDate(candidate)) return undefined;
+    if (!monthDate[3] && candidate < localDate(now, timeZone)) {
+      year += 1;
+      candidate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return candidate;
+  }
+
+  const numericDate = /\b(\d{1,2})\/(\d{1,2})\/(20\d{2})\b/.exec(message);
+  if (numericDate) {
+    const candidate = `${numericDate[3]}-${String(Number(numericDate[1])).padStart(2, '0')}-${String(Number(numericDate[2])).padStart(2, '0')}`;
+    if (validDate(candidate)) return candidate;
+  }
+
+  const relative = /\b(today|tomorrow)\b/i.exec(message)?.[1]?.toLowerCase();
+  if (relative) {
+    const range = getCalendarLookupTimeRange({
+      period: relative === 'today' ? 'today' : 'tomorrow',
+      timeZone,
+      now,
+    });
+    return range.timeMin ? localDate(new Date(range.timeMin), timeZone) : undefined;
+  }
+
+  const weekday = /\b(?:(next|this)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(message);
+  if (weekday?.[2]) {
+    return nextWeekday(now, timeZone, weekday[2], weekday[1]?.toLowerCase() === 'next');
+  }
+  return undefined;
+}
+
+function toMinutes(value: string) {
+  const [hours, minutes] = value.split(':').map(Number);
+  return hours! * 60 + minutes!;
+}
+
+function formatTime(minutes: number) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+function parseClock(value: string, meridiem: string) {
+  const [hourText, minuteText] = value.split(':');
+  let hour = Number(hourText);
+  const minute = Number(minuteText ?? 0);
+  if (hour < 1 || hour > 12 || minute > 59) return undefined;
+  hour %= 12;
+  if (meridiem.toLowerCase().startsWith('p')) hour += 12;
+  return formatTime(hour * 60 + minute);
+}
+
+function extractTimeWindow(message: string) {
+  const lower = message.toLowerCase();
+  const dayPart = /\b(morning|afternoon|evening)\b/.exec(lower)?.[1] as
+    | keyof typeof config.bookingTimeWindows
+    | undefined;
+  if (dayPart) {
+    const window = config.bookingTimeWindows[dayPart];
+    return { start: window.start, end: window.end, preference: dayPart };
+  }
+
+  const range = /\b(?:between|from)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\s+(?:and|to)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
+  if (range) {
+    const start = parseClock(`${range[1]}${range[2] ? `:${range[2]}` : ''}`, range[3]!);
+    const end = parseClock(`${range[4]}${range[5] ? `:${range[5]}` : ''}`, range[6]!);
+    if (start && end && toMinutes(end) > toMinutes(start)) return { start, end };
+  }
+
+  const exact = /\b(?:at|around|about|near)?\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
+  if (!exact) return undefined;
+  const start = parseClock(`${exact[1]}${exact[2] ? `:${exact[2]}` : ''}`, exact[3]!);
+  if (!start) return undefined;
+  return { start, end: formatTime(Math.min(toMinutes(start) + 30, 24 * 60)) };
+}
+
+function extractDuration(message: string) {
+  return extractDurationMinutes(message);
+}
+
+function extractTopic(message: string) {
+  const explicit = /\b(?:discuss|talk about|about|regarding|topic(?:\s+is)?|change the topic to)\s+(.+?)(?:[?.!,]|$)/i.exec(message);
+  const topic = explicit?.[1]?.trim().replace(/\s+/g, ' ');
+  return topic && topic.length <= 160 ? topic : undefined;
+}
+
+function isBookingIntent(message: string) {
+  return /\b(?:book|schedule|arrange|set up|setup)\b.{0,100}\b(?:meeting|session|appointment|event)\b|\b(?:book|schedule|arrange)\s+(?:a|an)\s+(?:meeting|session|appointment)\b/i
+    .test(message);
+}
+
+function isConfirmation(message: string) {
+  return /^(?:yes(?:,?\s+please)?|yeah|yep|correct|confirm|confirmed|please do|go ahead|that works|sounds good)[.! ]*$/i
+    .test(message.trim());
+}
+
+function isRejection(message: string) {
+  return /^(?:no|nope|cancel|never mind|nevermind|don't book)[.! ]*$/i.test(message.trim());
+}
+
+function looksLikeUnrelatedQuestion(message: string) {
+  return /[?]/.test(message) ||
+    /^(?:what|when|where|why|who|how|can|could|would|do|does|did|is|are|tell me|hi|hello)\b/i
+      .test(message.trim());
+}
+
+function formatSlot(slot: BookingSlot, timeZone: string) {
+  return new Intl.DateTimeFormat('en', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(slot.start));
+}
+
+function isSlotAvailable(slotStart: number, slotEnd: number, events: CalendarEvent[], timeZone: string) {
+  return !events.some((event) => {
+    if (!event.start || !event.end || event.status === 'cancelled') return false;
+    const eventStart = /^\d{4}-\d{2}-\d{2}$/.test(event.start)
+      ? Date.parse(zonedDateTime(event.start, '00:00', timeZone))
+      : Date.parse(event.start);
+    const eventEnd = /^\d{4}-\d{2}-\d{2}$/.test(event.end)
+      ? Date.parse(zonedDateTime(event.end, '00:00', timeZone))
+      : Date.parse(event.end);
+    return Number.isFinite(eventStart) && Number.isFinite(eventEnd) &&
+      eventStart < slotEnd && eventEnd > slotStart;
+  });
+}
+
+function isCalendarEventNotFound(error: unknown) {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as {
+    code?: unknown;
+    status?: unknown;
+    response?: { status?: unknown };
+  };
+  return record.code === 404 ||
+    record.code === '404' ||
+    record.status === 404 ||
+    record.response?.status === 404;
+}
+
+function slotsFromCalendar(
+  date: string,
+  window: { start: string; end: string },
+  durationMinutes: number,
+  events: CalendarEvent[],
+  timeZone: string,
+  now: Date,
+  preferredTime?: string,
+) {
+  const startMinute = toMinutes(window.start);
+  const endMinute = toMinutes(window.end);
+  const slots: BookingSlot[] = [];
+  for (let minute = startMinute; minute + durationMinutes <= endMinute; minute += 30) {
+    const start = zonedDateTime(date, formatTime(minute), timeZone);
+    const end = new Date(Date.parse(start) + durationMinutes * 60_000).toISOString();
+    if (Date.parse(start) <= now.getTime()) continue;
+    if (!isSlotAvailable(Date.parse(start), Date.parse(end), events, timeZone)) continue;
+    slots.push({ date, time: formatTime(minute), start, end });
+  }
+  return slots.sort((left, right) =>
+    Number(right.time === preferredTime) - Number(left.time === preferredTime) ||
+    left.time.localeCompare(right.time)).slice(0, 3);
+}
+
+function createEventId(bookingId: string) {
+  const hash = createHash('sha256').update(bookingId).digest('hex');
+  return `a${hash.slice(0, 39)}`;
+}
+
+function getMissingFields(state: BookingConversationState) {
+  const missing: string[] = [];
+  if (!state.booking.date) missing.push('date');
+  if (!state.booking.timeWindow) missing.push('time_window');
+  if (!state.booking.durationMinutes) missing.push('duration_minutes');
+  return missing;
+}
+
+function questionForMissing(field: string) {
+  if (field === 'date') return 'What day would you like to meet?';
+  if (field === 'time_window') return 'What time of day works best for you?';
+  return 'How long should the session be?';
+}
+
+function isActive(state: BookingConversationState) {
+  return !['IDLE', 'BOOKED', 'EXPIRED'].includes(state.stage);
+}
+
+export class BookingConversationService {
+  private readonly now: () => Date;
+  private readonly expirationMs: number;
+
+  constructor(private readonly options: BookingConversationOptions) {
+    this.now = options.now ?? (() => new Date());
+    this.expirationMs = options.expirationMs ?? DAY_MS;
+  }
+
+  async handleMessage(input: BookingConversationKey & {
+    message: string;
+    messageId?: string;
+    receivedAt?: string;
+  }): Promise<BookingConversationResult> {
+    const text = input.message.trim();
+    if (!text) return { handled: false };
+    const senderPhone = input.senderPhone.replace(/\D/g, '');
+    if (!senderPhone) throw new Error('WhatsApp sender phone must contain digits.');
+    const now = this.now();
+    const receivedAt = input.receivedAt ? new Date(input.receivedAt) : now;
+    if (!Number.isFinite(receivedAt.getTime())) {
+      throw new Error('WhatsApp message receivedAt must be a valid timestamp.');
+    }
+    const resolvedTimeZone = await this.options.resolveUserTimeZone?.(input.ownerUserId);
+    if (resolvedTimeZone && !isValidTimeZone(resolvedTimeZone)) {
+      throw new Error('The authenticated owner has an invalid time zone configured.');
+    }
+    const timeZone = resolvedTimeZone ?? config.appTimeZone;
+
+    return this.options.repository.withMessageLock(
+      { ownerUserId: input.ownerUserId, senderPhone },
+      input.messageId,
+      async (existing) => {
+        let state = existing;
+        const hadActiveState = Boolean(state && isActive(state));
+        if (state && isActive(state) && now.getTime() - Date.parse(state.lastUpdated) > this.expirationMs) {
+          state = {
+            ...state,
+            stage: 'EXPIRED',
+            booking: { ...state.booking, status: 'expired' },
+            lastUpdated: now.toISOString(),
+          };
+        }
+
+        if (state?.stage === 'EXPIRED' && !isBookingIntent(text)) {
+          const likelyReply = !looksLikeUnrelatedQuestion(text) && (
+            isConfirmation(text) ||
+            isRejection(text) ||
+            Boolean(extractDate(text, timeZone, receivedAt)) ||
+            Boolean(extractTimeWindow(text)) ||
+            Boolean(extractDuration(text)) ||
+            text.length <= 100
+          );
+          if (likelyReply) {
+            const response = 'That pending booking request expired. Please send the day, time of day, and session length again to start a new one.';
+            const updated = {
+              ...state,
+              lastUpdated: now.toISOString(),
+              history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }]
+                .slice(-MAX_HISTORY),
+            };
+            return { state: updated, result: { handled: true, response } };
+          }
+        }
+
+        if (state?.stage === 'FAILED' && /\b(?:retry|try again)\b/i.test(text)) {
+          if (state.booking.selectedSlot && state.booking.topic) {
+            return this.createBooking(state, input.ownerUserId, now);
+          }
+          return this.checkAvailability(state, now);
+        }
+
+        if (!state || state.stage === 'IDLE' || state.stage === 'EXPIRED' || state.stage === 'FAILED') {
+          if (!isBookingIntent(text)) {
+            return { state, result: { handled: false } };
+          }
+          state = {
+            intent: 'calendar_scheduling',
+            stage: 'COLLECTING_INFORMATION',
+            booking: {
+              id: randomUUID(),
+              attendee: 'owner',
+              timezone: timeZone,
+              status: 'collecting_information',
+            },
+            offeredSlots: [],
+            missingFields: [],
+            awaitingFields: [],
+            history: [],
+            lastUpdated: now.toISOString(),
+          };
+        } else if (state.stage === 'BOOKED') {
+          if (isBookingIntent(text)) {
+            state = {
+              intent: 'calendar_scheduling',
+              stage: 'COLLECTING_INFORMATION',
+              booking: {
+                id: randomUUID(),
+                attendee: 'owner',
+                timezone: timeZone,
+                status: 'collecting_information',
+              },
+              offeredSlots: [],
+              missingFields: [],
+              awaitingFields: [],
+              history: [],
+              lastUpdated: now.toISOString(),
+            };
+          } else if (isConfirmation(text) || extractTimeWindow(text) || extractDuration(text)) {
+            return {
+              state,
+              result: {
+                handled: true,
+                response: 'That session is already booked. If you need another one, tell me the day and time you have in mind.',
+              },
+            };
+          } else {
+            return { state, result: { handled: false } };
+          }
+        } else if (!isActive(state)) {
+          return { state, result: { handled: false } };
+        }
+
+        const history = [...state.history, {
+          role: 'customer' as const,
+          content: text,
+          at: now.toISOString(),
+        }].slice(-MAX_HISTORY);
+        state = {
+          ...state,
+          booking: { ...state.booking, timezone: timeZone },
+          history,
+          lastUpdated: now.toISOString(),
+        };
+
+        if (
+          hadActiveState &&
+          looksLikeUnrelatedQuestion(text) &&
+          !/\b(?:move|change|make it|reschedule|shift|instead)\b/i.test(text) &&
+          !extractTopic(text) &&
+          !isBookingIntent(text)
+        ) {
+          return { state, result: { handled: false, pending: true } };
+        }
+
+        if (isRejection(text)) {
+          const response = 'No problem — I won’t book that session.';
+          return {
+            state: {
+              ...state,
+              stage: 'IDLE',
+              booking: { ...state.booking, status: 'cancelled' },
+              offeredSlots: [],
+              awaitingFields: [],
+              lastQuestion: undefined,
+              history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }].slice(-MAX_HISTORY),
+            },
+            result: { handled: true, response },
+          };
+        }
+
+        const date = extractDate(text, timeZone, receivedAt);
+        const extractedTimeWindow = extractTimeWindow(text);
+        const duration = extractDuration(text);
+        const explicitTopic = extractTopic(text);
+        const selectedOfferedSlots =
+          state.stage === 'AWAITING_TIME_SELECTION' &&
+          extractedTimeWindow &&
+          !date &&
+          !duration
+            ? state.offeredSlots.filter((slot) => slot.time === extractedTimeWindow.start)
+            : [];
+        const selectedOfferedSlot = selectedOfferedSlots.length === 1
+          ? selectedOfferedSlots[0]
+          : undefined;
+        const timeWindow = selectedOfferedSlot ? undefined : extractedTimeWindow;
+        let timingChanged = false;
+        if (date && date !== state.booking.date) {
+          state.booking.date = date;
+          timingChanged = true;
+        }
+        if (timeWindow && (
+          timeWindow.start !== state.booking.timeWindow?.start ||
+          timeWindow.end !== state.booking.timeWindow?.end
+        )) {
+          state.booking.timeWindow = timeWindow;
+          timingChanged = true;
+        }
+        if (duration && duration !== state.booking.durationMinutes) {
+          state.booking.durationMinutes = duration;
+          timingChanged = true;
+        }
+        if (explicitTopic) state.booking.topic = explicitTopic;
+        if (timingChanged) {
+          state.booking.selectedSlot = undefined;
+          state.offeredSlots = [];
+        }
+
+        if (selectedOfferedSlot) {
+          state.booking.selectedSlot = selectedOfferedSlot;
+        } else if (selectedOfferedSlots.length > 1) {
+          const response = 'I found that time on more than one day. Which date did you mean?';
+          return this.saveResponse(state, response, ['date'], 'AWAITING_TIME_SELECTION', now);
+        }
+
+        if (
+          !state.booking.topic &&
+          !explicitTopic &&
+          state.stage === 'AWAITING_REQUIRED_DETAILS' &&
+          !looksLikeUnrelatedQuestion(text) &&
+          text.length <= 100 &&
+          !extractTimeWindow(text) &&
+          !extractDuration(text) &&
+          !extractDate(text, timeZone, receivedAt)
+        ) {
+          state.booking.topic = text.replace(/[.!]+$/, '').trim();
+        }
+
+        if (
+          !date &&
+          !timeWindow &&
+          !duration &&
+          !explicitTopic &&
+          !state.booking.selectedSlot &&
+          !isConfirmation(text) &&
+          !isRejection(text) &&
+          !isBookingIntent(text)
+        ) {
+          return { state, result: { handled: false, pending: true } };
+        }
+
+        if (state.booking.selectedSlot) {
+          if (!state.booking.topic) {
+            const response = 'What would you like us to discuss during the session?';
+            return this.saveResponse(state, response, ['topic'], 'AWAITING_REQUIRED_DETAILS', now);
+          }
+          if (state.stage !== 'AWAITING_CONFIRMATION' || explicitTopic || timingChanged) {
+            const response = `Please confirm: a ${state.booking.durationMinutes}-minute session about ${state.booking.topic} on ${formatSlot(state.booking.selectedSlot, timeZone)}. Should I add it to my calendar?`;
+            return this.saveResponse(state, response, [], 'AWAITING_CONFIRMATION', now);
+          }
+          if (isConfirmation(text)) {
+            return this.createBooking(state, input.ownerUserId, now);
+          }
+          if (state.stage === 'AWAITING_CONFIRMATION') {
+            const response = 'Please reply yes to add the proposed session to my calendar, or no to cancel.';
+            return this.saveResponse(state, response, [], 'AWAITING_CONFIRMATION', now);
+          }
+        }
+
+        if (state.stage === 'AWAITING_CONFIRMATION' && isConfirmation(text)) {
+          return this.createBooking(state, input.ownerUserId, now);
+        }
+
+        state.missingFields = getMissingFields(state);
+        if (state.missingFields.length > 0) {
+          const response = questionForMissing(state.missingFields[0]!);
+          return this.saveResponse(
+            state,
+            response,
+            [state.missingFields[0]!],
+            'COLLECTING_INFORMATION',
+            now,
+          );
+        }
+
+        if (
+          timingChanged ||
+          state.offeredSlots.length === 0 ||
+          state.stage === 'COLLECTING_INFORMATION' ||
+          state.stage === 'CHECKING_AVAILABILITY'
+        ) {
+          return this.checkAvailability(state, now);
+        }
+
+        if (state.stage === 'AWAITING_TIME_SELECTION') {
+          const response = this.offerSlots(state);
+          return this.saveResponse(state, response, ['time_selection'], 'AWAITING_TIME_SELECTION', now);
+        }
+
+        if (state.stage === 'AWAITING_REQUIRED_DETAILS' && state.booking.topic) {
+          const response = `Please confirm: a ${state.booking.durationMinutes}-minute session about ${state.booking.topic} on ${state.booking.selectedSlot ? formatSlot(state.booking.selectedSlot, timeZone) : 'your chosen time'}. Should I add it to my calendar?`;
+          return this.saveResponse(state, response, [], 'AWAITING_CONFIRMATION', now);
+        }
+
+        return { state, result: { handled: false, pending: true } };
+      },
+    );
+  }
+
+  private async checkAvailability(state: BookingConversationState, now: Date) {
+    state.stage = 'CHECKING_AVAILABILITY';
+    state.booking.status = 'checking_availability';
+    state.booking.selectedSlot = undefined;
+    state.missingFields = [];
+    try {
+      const { date, timeWindow, durationMinutes, timezone } = state.booking;
+      if (!date || !timeWindow || !durationMinutes) {
+        throw new Error('Booking availability requires a date, time window, and duration.');
+      }
+      const events = await this.options.calendar.listEvents({
+        startDate: date,
+        endDate: date,
+        timeZone: timezone,
+      });
+      const slots = slotsFromCalendar(
+        date,
+        timeWindow,
+        durationMinutes,
+        events,
+        timezone,
+        now,
+        timeWindow.preference ? undefined : timeWindow.start,
+      );
+      state.offeredSlots = slots;
+      if (slots.length === 0) {
+        const when = timeWindow.preference ?? `between ${timeWindow.start} and ${timeWindow.end}`;
+        const response = `I couldn't find a conflict-free ${durationMinutes}-minute slot on ${date} ${when} in my connected primary calendar. Would another time or day work?`;
+        return this.saveResponse(state, response, ['time_window'], 'AWAITING_TIME_SELECTION', now);
+      }
+      const response = this.offerSlots(state);
+      return this.saveResponse(state, response, ['time_selection'], 'AWAITING_TIME_SELECTION', now);
+    } catch (error) {
+      logger.error({
+        bookingId: state.booking.id,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      }, 'WhatsApp booking availability lookup failed');
+      const response = 'I couldn’t check my calendar just now, so I can’t confirm availability. Please try again in a moment.';
+      return this.saveResponse(state, response, [], 'FAILED', now);
+    }
+  }
+
+  private offerSlots(state: BookingConversationState) {
+    const slots = state.offeredSlots.map((slot) => formatSlot(slot, state.booking.timezone));
+    if (slots.length === 0) {
+      return 'I don’t have a conflict-free time in that window. What other day or time should I check?';
+    }
+    return `I checked my connected primary calendar and found no conflicts at ${slots.join(', or ')}. Which time works best for you?`;
+  }
+
+  private saveResponse(
+    state: BookingConversationState,
+    response: string,
+    awaitingFields: string[],
+    stage: BookingStage,
+    now: Date,
+  ) {
+    const updated: BookingConversationState = {
+      ...state,
+      stage,
+      booking: {
+        ...state.booking,
+        status: stage.toLowerCase(),
+      },
+      awaitingFields,
+      lastQuestion: response,
+      lastUpdated: now.toISOString(),
+      history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }]
+        .slice(-MAX_HISTORY),
+    };
+    return { state: updated, result: { handled: true, response, pending: isActive(updated) } };
+  }
+
+  private async createBooking(
+    state: BookingConversationState,
+    ownerUserId: string,
+    now: Date,
+  ): Promise<{ state: BookingConversationState; result: BookingConversationResult }> {
+    const slot = state.booking.selectedSlot;
+    const topic = state.booking.topic;
+    const timeWindow = state.booking.timeWindow;
+    const duration = state.booking.durationMinutes;
+    if (!slot || !topic || !duration || !timeWindow) {
+      const response = 'I’m missing a booking detail. Please choose a time and tell me what the session is about.';
+      return this.saveResponse(state, response, ['time_selection', 'topic'], 'AWAITING_REQUIRED_DETAILS', now);
+    }
+    const eventId = createEventId(state.booking.id);
+    const event: calendar_v3.Schema$Event = {
+      id: eventId,
+      summary: `Session: ${topic}`,
+      description: 'Session arranged through VICO AI WhatsApp booking.',
+      start: { dateTime: slot.start, timeZone: state.booking.timezone },
+      end: { dateTime: slot.end, timeZone: state.booking.timezone },
+      extendedProperties: { private: { vicoBookingId: state.booking.id } },
+    };
+
+    return this.options.repository.withOwnerCalendarLock(ownerUserId, async () => {
+      let alreadyCreated: calendar_v3.Schema$Event | undefined;
+      try {
+        alreadyCreated = await this.options.calendar.getEvent(eventId);
+      } catch (error) {
+        if (!isCalendarEventNotFound(error)) {
+          logger.error({
+            bookingId: state.booking.id,
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          }, 'WhatsApp booking idempotency lookup failed');
+          const response = 'I couldn’t safely verify whether this session is already on my calendar, so I did not create another one.';
+          return this.saveResponse(state, response, [], 'FAILED', now);
+        }
+      }
+      if (alreadyCreated) {
+        if (alreadyCreated.extendedProperties?.private?.vicoBookingId !== state.booking.id) {
+          const response = 'I couldn’t safely verify the existing calendar event, so I did not create another one.';
+          return this.saveResponse(state, response, [], 'FAILED', now);
+        }
+        return this.markBooked(state, alreadyCreated, eventId, now);
+      }
+
+      let events: CalendarEvent[];
+      try {
+        events = await this.options.calendar.listEvents({
+          startDate: slot.date,
+          endDate: slot.date,
+          timeZone: state.booking.timezone,
+        });
+      } catch (error) {
+        logger.error({
+          bookingId: state.booking.id,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        }, 'WhatsApp booking final availability check failed');
+        const response = 'I couldn’t recheck my calendar before booking, so I haven’t added anything. Please try again in a moment.';
+        return this.saveResponse(state, response, [], 'FAILED', now);
+      }
+
+      if (
+        Date.parse(slot.start) <= now.getTime() ||
+        !isSlotAvailable(Date.parse(slot.start), Date.parse(slot.end), events, state.booking.timezone)
+      ) {
+        state.booking.selectedSlot = undefined;
+        state.offeredSlots = slotsFromCalendar(
+          slot.date,
+          timeWindow,
+          duration,
+          events,
+          state.booking.timezone,
+          now,
+        );
+        const response = state.offeredSlots.length > 0
+          ? `That time is no longer free of conflicts in my primary calendar. ${this.offerSlots(state)}`
+          : 'That time is no longer free of conflicts in my primary calendar, and I found no other suitable time in that window. What other day or time should I check?';
+        return this.saveResponse(state, response, ['time_selection'], 'AWAITING_TIME_SELECTION', now);
+      }
+
+      try {
+        const approval = await this.options.approval.evaluate({
+          userId: ownerUserId,
+          toolName: 'calendar_create',
+          payload: { calendarId: 'primary', event },
+        });
+        if (!approval.approved) {
+          const response = approval.message ?? 'I can’t add that session because calendar approval is required.';
+          return this.saveResponse(state, response, [], 'FAILED', now);
+        }
+        state.stage = 'BOOKING';
+        state.booking.status = 'booking';
+        let created: calendar_v3.Schema$Event;
+        try {
+          created = await this.options.calendar.createEvent(event);
+        } catch (createError) {
+          let existing: calendar_v3.Schema$Event;
+          try {
+            existing = await this.options.calendar.getEvent(eventId);
+          } catch (lookupError) {
+            if (isCalendarEventNotFound(lookupError)) throw createError;
+            throw lookupError;
+          }
+          if (existing?.extendedProperties?.private?.vicoBookingId === state.booking.id) {
+            created = existing;
+          } else {
+            throw createError;
+          }
+        }
+        return this.markBooked(state, created, eventId, now);
+      } catch (error) {
+        logger.error({
+          bookingId: state.booking.id,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        }, 'WhatsApp booking calendar event creation failed');
+        const response = 'I couldn’t add the session to my calendar. No booking was confirmed; please try again or choose another time.';
+        return this.saveResponse(state, response, [], 'FAILED', now);
+      }
+    });
+  }
+
+  private markBooked(
+    state: BookingConversationState,
+    event: calendar_v3.Schema$Event,
+    eventId: string,
+    now: Date,
+  ) {
+    const slot = state.booking.selectedSlot!;
+    const topic = state.booking.topic!;
+    const duration = state.booking.durationMinutes!;
+    const response = `Done — I’ve booked your ${duration}-minute session about ${topic} for ${formatSlot(slot, state.booking.timezone)}.`;
+    const updated: BookingConversationState = {
+      ...state,
+      stage: 'BOOKED',
+      booking: { ...state.booking, status: 'booked', eventId: event.id ?? eventId },
+      awaitingFields: [],
+      missingFields: [],
+      lastQuestion: undefined,
+      lastUpdated: now.toISOString(),
+      history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }]
+        .slice(-MAX_HISTORY),
+    };
+    return { state: updated, result: { handled: true, response, pending: false } };
+  }
+}

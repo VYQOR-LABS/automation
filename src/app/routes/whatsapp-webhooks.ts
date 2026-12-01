@@ -20,6 +20,7 @@ export async function registerWhatsAppWebhookRoutes(api: FastifyInstance, contex
     calendarService,
     gmailService,
     whatsappService,
+    bookingConversationService,
     approvalService,
     toolRegistry,
     validationErrorResponse,
@@ -197,6 +198,32 @@ export async function registerWhatsAppWebhookRoutes(api: FastifyInstance, contex
         },
         'Signed WhatsApp webhook message received',
       );
+      if (incoming.text.trim()) {
+        const ownerUserId = await requireAppOwnerUserId();
+        const timestamp = incoming.timestamp && /^\d+$/.test(incoming.timestamp)
+          ? Number(incoming.timestamp) * 1000
+          : undefined;
+        const receivedAt = timestamp === undefined ? undefined : new Date(timestamp);
+        const booking = await bookingConversationService.handleMessage({
+          ownerUserId,
+          senderPhone: incoming.from,
+          message: incoming.text,
+          messageId: incoming.id,
+          ...(receivedAt && Number.isFinite(receivedAt.getTime())
+            ? { receivedAt: receivedAt.toISOString() }
+            : {}),
+        });
+        if (booking.handled && booking.response) {
+          await whatsappService.sendTextMessage(incoming.from, booking.response);
+        } else if (booking.pending) {
+          await aiOrchestrator.process({
+            userId: ownerUserId,
+            phone: incoming.from,
+            message: incoming.text,
+            flowId: incoming.id,
+          });
+        }
+      }
       return { status: 'received', incoming };
     }
   );

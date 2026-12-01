@@ -6,6 +6,7 @@ import {
   AiProviderError,
   PlanningJsonError,
   PlanningSchemaError,
+  parsePlanningJson,
   type AiPlanningDecision,
   type AiProvider,
 } from '../provider.js';
@@ -107,11 +108,17 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
         `Possible named entities (non-binding): ${intelligence.entities.map(({ original }) => original).join(', ') || 'none'}.`,
         `Possible time expressions (non-binding): ${intelligence.timeExpressions.join(', ') || 'none'}.`,
         `Possible search terms (non-binding): ${intelligence.searchTerms.join(', ')}.`,
+        ...(intelligence.booking
+          ? [`Non-binding extracted booking facts: ${JSON.stringify(intelligence.booking)}. Do not ask for a date, time preference, or duration already present; the authenticated owner's calendar can be checked without a meeting topic.`]
+          : []),
+        ...(intelligence.intent === 'calendar_availability' && intelligence.requestedPerson
+          ? [`Calendar scope: the registered calendar lookup checks only the authenticated user's primary calendar; do not claim ${intelligence.requestedPerson}'s availability unless their calendar is actually available and checked.`]
+          : []),
       ],
       availableTools: lookupTools,
     });
     planningRaw = planned.raw;
-    planningDecision = planned.decision;
+    planningDecision = parsePlanningJson(JSON.stringify(planned.decision));
     await executionTrace?.record(executionId, {
       stage: 'request_planning',
       status: 'completed',
@@ -142,10 +149,13 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
         message: error instanceof Error
           ? error.message
           : 'The planning stage failed with an unknown error.',
+        ...(error instanceof PlanningSchemaError
+          ? { issues: error.issues }
+          : {}),
       },
     });
     const fallback = error instanceof PlanningJsonError || error instanceof PlanningSchemaError
-      ? createPhraseFallback(request.message)
+      ? createIntelligenceFallback(request.message, intelligence, lookupTools)
       : undefined;
     if (fallback) {
       planningDecision = fallback;
@@ -158,6 +168,19 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
         fallbackAction: fallback.action,
         fallbackTool: fallback.tool,
       }, 'ai.planning.fallback');
+      await executionTrace?.record(executionId, {
+        stage: 'planning_fallback',
+        status: 'completed',
+        input: {
+          reason: 'invalid_planner_response',
+          ...(error instanceof PlanningSchemaError ? { issues: error.issues } : {}),
+        },
+        output: {
+          action: fallback.action,
+          tools: fallback.tools?.map(({ name }) => name) ??
+            (fallback.tool ? [fallback.tool] : []),
+        },
+      });
     } else {
       timings.planningMs = elapsedMs(planningStartedAt);
       timings.totalMs = elapsedMs(flowStartedAt);
@@ -178,11 +201,84 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
     }
   }
 
+  const expectedToolNames = intelligence.tools.filter((name) =>
+    lookupTools.some((tool) => tool.name === name));
+  const selectedToolNames = planningDecision.tools?.map(({ name }) =>
+    name) ?? (planningDecision.tool ? [planningDecision.tool] : []);
+  const hasSchedulingQuery = Boolean(intelligence.requestedPerson) ||
+    intelligence.entities.some((entity) =>
+      entity.kind === 'organization' || entity.kind === 'event' || entity.kind === 'unknown');
+  const hasAvailabilityDetails = Boolean(
+    intelligence.booking?.dateExpression &&
+    (intelligence.booking.timePreference || intelligence.booking.preferredTime) &&
+    intelligence.booking.durationMinutes,
+  );
+  const missingSchedulingQuery = intelligence.intent === 'calendar_scheduling' &&
+    !hasSchedulingQuery && !hasAvailabilityDetails;
+  const hasUnknownTool = selectedToolNames.some((name) =>
+    !lookupTools.some((tool) => tool.name === name));
+  const selectionMatchesIntent = expectedToolNames.length === selectedToolNames.length &&
+    expectedToolNames.every((name) => selectedToolNames.includes(name));
+  if (
+    planningDecision.action === 'request_clarification' &&
+    intelligence.intent === 'calendar_scheduling' &&
+    !intelligence.clarificationRequired
+  ) {
+    const fallback = createIntelligenceFallback(request.message, intelligence, lookupTools);
+    if (fallback) planningDecision = fallback;
+  }
+  if (
+    planningDecision.action !== 'request_clarification' &&
+    (
+    hasUnknownTool ||
+    missingSchedulingQuery ||
+    (expectedToolNames.length > 0 && !selectionMatchesIntent) ||
+    (expectedToolNames.length === 0 && selectedToolNames.length > 0)
+    )
+  ) {
+    const fallback = createIntelligenceFallback(request.message, intelligence, lookupTools);
+    if (fallback) {
+      logger.warn({
+        flowId,
+        userId: request.userId,
+        reason: hasUnknownTool
+          ? 'planner_selected_unregistered_tool'
+          : expectedToolNames.length > 0
+            ? 'planner_tool_selection_conflicts_with_intent'
+            : 'planner_selected_unnecessary_tool',
+        rejectedToolNames: selectedToolNames,
+        fallbackAction: fallback.action,
+        fallbackToolNames: fallback.tools?.map(({ name }) => name) ??
+          (fallback.tool ? [fallback.tool] : []),
+      }, 'ai.planning.fallback');
+      await executionTrace?.record(executionId, {
+        stage: 'planning_fallback',
+        status: 'completed',
+        input: {
+          reason: hasUnknownTool
+            ? 'planner_selected_unregistered_tool'
+            : missingSchedulingQuery
+              ? 'missing_required_scheduling_entity'
+              : expectedToolNames.length > 0
+                ? 'planner_tool_selection_conflicts_with_intent'
+                : 'planner_selected_unnecessary_tool',
+          rejectedToolNames: selectedToolNames,
+        },
+        output: {
+          action: fallback.action,
+          tools: fallback.tools?.map(({ name }) => name) ??
+            (fallback.tool ? [fallback.tool] : []),
+        },
+      });
+      planningDecision = fallback;
+    }
+  }
+
   if (
     planningDecision.action === 'respond_directly' &&
     intelligence.intent !== 'memory_search'
   ) {
-    const fallback = createPhraseFallback(request.message);
+    const fallback = createIntelligenceFallback(request.message, intelligence, lookupTools);
     if (fallback) {
       planningDecision = fallback;
       logger.warn({
@@ -237,41 +333,140 @@ export async function planRequest(options: PlanningOptions): Promise<AiPlanningD
   return planningDecision;
 }
 
-function createPhraseFallback(message: string): AiPlanningDecision | undefined {
-  const normalized = message.toLowerCase();
-  const isLookupRequest = /\b(what|when|where|who|which|find|search|check|look|show|tell me|upcoming|schedule|do i have|is there|any)\b|\?/.test(normalized);
-  if (!isLookupRequest) return undefined;
-
-  const asksCalendar = /\b(calendar|schedule|meetings?)\b|\bcalendar\s+events?\b/.test(normalized);
-  const asksGmail = /\b(email|gmail|inbox|messages?)\b/.test(normalized);
-  if (asksCalendar && asksGmail) {
+function createIntelligenceFallback(
+  message: string,
+  intelligence: ReturnType<IntelligenceService['understand']>,
+  availableTools: PlanningOptions['toolList'],
+): AiPlanningDecision | undefined {
+  const availableNames = new Set(availableTools.map(({ name }) => name));
+  const tools: AiPlanningDecision['tools'] = [];
+  if (intelligence.clarificationRequired) {
     return {
       action: 'request_clarification',
-      clarification: 'Would you like me to check your calendar or search your email?',
-      confidence: 1,
-      reason: 'The request mentions both lookup sources.',
+      clarification: intelligence.clarification ?? 'Which person or item did you mean?',
+      confidence: intelligence.confidence,
+      reason: 'The extracted entity has multiple plausible matches.',
+    };
+  }
+  if (intelligence.intent === 'direct_conversation' || intelligence.intent === 'follow_up') {
+    return {
+      action: 'respond_directly',
+      confidence: intelligence.confidence,
+      reason: 'No external integration is required for this request.',
+    };
+  }
+  if (intelligence.intent === 'memory_search') {
+    return {
+      action: 'respond_directly',
+      confidence: intelligence.confidence,
+      reason: 'Relevant saved context was retrieved before planning.',
     };
   }
 
-  const tool = asksGmail ? 'gmail_search' : 'calendar_lookup';
-  const period = /\btomorrow\b/.test(normalized)
-    ? 'tomorrow'
-    : /\b(this week|week)\b/.test(normalized)
-      ? 'this_week'
-      : /\btoday\b/.test(normalized)
-        ? 'today'
-        : 'upcoming';
-  const arguments_ = tool === 'gmail_search'
-    ? { query: message }
-    : { period };
+  if (intelligence.intent === 'calendar_scheduling') {
+    if (!availableNames.has('calendar_scheduling_lookup')) {
+      return {
+        action: 'request_clarification',
+        clarification: 'Calendar scheduling lookup is not available in this configuration.',
+        confidence: 1,
+        reason: 'The required read-only scheduling tool is not registered.',
+      };
+    }
+    const queryEntity = intelligence.requestedPerson ??
+      intelligence.entities.find((entity) =>
+        entity.kind === 'organization' || entity.kind === 'event' || entity.kind === 'unknown')
+        ?.resolved ??
+      intelligence.entities.find((entity) =>
+        entity.kind === 'organization' || entity.kind === 'event' || entity.kind === 'unknown')
+        ?.original;
+    const booking = intelligence.booking;
+    if (
+      !queryEntity &&
+      (!booking?.dateExpression ||
+        (!booking.timePreference && !booking.preferredTime) ||
+        !booking.durationMinutes)
+    ) {
+      const missing = !booking?.dateExpression
+        ? 'What day would you like to meet?'
+        : !booking.timePreference && !booking.preferredTime
+          ? 'What time of day works best for you?'
+          : 'How long should the session be?';
+      return {
+        action: 'request_clarification',
+        clarification: missing,
+        confidence: 0.9,
+        reason: 'The availability lookup needs a date, time preference, and duration.',
+      };
+    }
+    const period = getSchedulingPeriod(message);
+    const arguments_ = {
+      ...(queryEntity ? { q: queryEntity } : {}),
+      preferenceText: message,
+      ...(period ? { period } : {}),
+      ...(booking?.durationMinutes ? { durationMinutes: booking.durationMinutes } : {}),
+      ...(booking?.timePreference ? { dayPart: booking.timePreference } : {}),
+      ...(booking?.preferredTime ? { preferredTime: booking.preferredTime } : {}),
+    };
+    tools.push({ name: 'calendar_scheduling_lookup', arguments: arguments_, priority: 1 });
+  } else {
+    for (const name of intelligence.tools) {
+      if (!availableNames.has(name)) continue;
+      const arguments_ = name === 'gmail_search'
+        ? { query: message }
+        : { period: getCalendarPeriod(message) };
+      tools.push({ name, arguments: arguments_, priority: tools.length + 1 });
+    }
+  }
+  if (tools.length === 0) {
+    return {
+      action: 'request_clarification',
+      clarification: 'I could not find a registered integration for that request.',
+      confidence: 1,
+      reason: 'No matching registered lookup tool is available.',
+    };
+  }
   return {
-    action: 'execute_tool',
-    tool,
-    parameters: arguments_,
-    tools: [{ name: tool, arguments: arguments_, priority: 1 }],
-    confidence: 0.9,
-    reason: asksGmail || asksCalendar
-      ? 'Selected from explicit lookup-source wording.'
-      : 'Calendar is the default lookup source when none is specified.',
+    action: tools.length === 1 ? 'execute_tool' : 'execute_multiple_tools',
+    tool: tools.length === 1 ? tools[0]?.name : undefined,
+    parameters: tools.length === 1 ? tools[0]?.arguments : undefined,
+    tools,
+    confidence: intelligence.confidence,
+    reason: 'Selected only registered tools matching the classified user intent.',
   };
+}
+
+function getCalendarPeriod(message: string) {
+  const normalized = message.toLowerCase();
+  if (/\bthis weekend\b/.test(normalized)) return 'this_weekend';
+  if (/\bthis morning\b/.test(normalized)) return 'this_morning';
+  if (/\bthis afternoon\b/.test(normalized)) return 'this_afternoon';
+  if (/\btonight\b|\bthis evening\b/.test(normalized)) return 'tonight';
+  if (/\byesterday\b/.test(normalized)) return 'yesterday';
+  if (/\btomorrow\b/.test(normalized)) return 'tomorrow';
+  if (/\bnext week\b/.test(normalized)) return 'next_week';
+  if (/\blast week\b/.test(normalized)) return 'last_week';
+  if (/\bthis week\b/.test(normalized)) return 'this_week';
+  if (/\bnext month\b/.test(normalized)) return 'next_month';
+  if (/\blast month\b/.test(normalized)) return 'last_month';
+  if (/\bthis month\b/.test(normalized)) return 'this_month';
+  if (/\btoday\b|\bnoon\b|\bmidday\b|\bmidnight\b|\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b|\bbetween\b|\bin\s+\w+\s+hours?\b/.test(normalized)) {
+    return 'today';
+  }
+  if (/\bnext\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/.test(normalized)) {
+    return 'upcoming';
+  }
+  if (/\bmorning\b/.test(normalized)) return 'this_morning';
+  if (/\bafternoon\b/.test(normalized)) return 'this_afternoon';
+  if (/\bevening\b/.test(normalized)) return 'tonight';
+  return 'upcoming';
+}
+
+function getSchedulingPeriod(message: string): 'tomorrow' | 'this_week' | 'this_weekend' | 'next_week' | 'next_month' | undefined {
+  const normalized = message.toLowerCase();
+  if (/\btomorrow\b/.test(normalized)) return 'tomorrow';
+  if (/\bthis weekend\b/.test(normalized)) return 'this_weekend';
+  if (/\bthis week\b/.test(normalized)) return 'this_week';
+  if (/\bnext week\b/.test(normalized)) return 'next_week';
+  if (/\bnext month\b/.test(normalized)) return 'next_month';
+  return undefined;
 }

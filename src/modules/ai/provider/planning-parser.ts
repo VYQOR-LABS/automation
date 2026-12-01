@@ -1,4 +1,11 @@
+import { z } from 'zod';
 import type { AiPlanningDecision } from './types.js';
+
+export type PlanningValidationIssue = {
+  path: string[];
+  code: string;
+  message: string;
+};
 
 export class PlanningJsonError extends Error {
   constructor(message = 'The planner response was not valid JSON.') {
@@ -8,10 +15,82 @@ export class PlanningJsonError extends Error {
 }
 
 export class PlanningSchemaError extends Error {
-  constructor(message = 'The planner response did not match the planning schema.') {
+  constructor(
+    message = 'The planner response did not match the planning schema.',
+    readonly issues: PlanningValidationIssue[] = [],
+  ) {
     super(message);
     this.name = 'PlanningSchemaError';
   }
+}
+
+const plannedToolSchema = z.object({
+  name: z.string().trim().min(1),
+  arguments: z.record(z.string(), z.unknown()),
+  priority: z.number().int().min(1).optional(),
+  dependsOn: z.array(z.string()).optional(),
+  requiresFullContent: z.boolean().optional(),
+}).strict();
+
+const planningDecisionSchema = z.object({
+  action: z.enum([
+    'respond_directly',
+    'execute_tool',
+    'execute_multiple_tools',
+    'request_clarification',
+    'require_approval',
+  ]),
+  objective: z.string().optional(),
+  tools: z.array(plannedToolSchema).optional(),
+  tool: z.string().trim().min(1).optional(),
+  parameters: z.record(z.string(), z.unknown()).optional(),
+  clarification: z.string().optional(),
+  reason: z.string().optional(),
+  confidence: z.number().finite().min(0).max(1).optional(),
+  entities: z.array(z.string()).optional(),
+  searchCriteria: z.array(z.string()).optional(),
+}).strict().superRefine((decision, context) => {
+  if (decision.action === 'execute_tool' || decision.action === 'require_approval') {
+    if (!decision.tool && decision.tools?.length !== 1) {
+      context.addIssue({
+        code: 'custom',
+        path: ['tool'],
+        message: 'A single-tool decision requires a tool name or exactly one planned tool.',
+      });
+    }
+    if (
+      decision.tool &&
+      decision.tools?.length === 1 &&
+      decision.tools[0]?.name !== decision.tool
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['tool'],
+        message: 'The legacy tool name must match the single planned tool.',
+      });
+    }
+  }
+  if (decision.action === 'execute_multiple_tools' && (decision.tools?.length ?? 0) < 2) {
+    context.addIssue({
+      code: 'custom',
+      path: ['tools'],
+      message: 'A multiple-tool decision requires at least two planned tools.',
+    });
+  }
+});
+
+function schemaErrorFromIssues(issues: z.core.$ZodIssue[]) {
+  const validationIssues = issues.map((issue) => ({
+    path: issue.path.map(String),
+    code: issue.code,
+    message: issue.message,
+  }));
+  const summary = validationIssues.map(({ path, message }) =>
+    `${path.length ? path.join('.') : '<root>'}: ${message}`).join('; ');
+  return new PlanningSchemaError(
+    summary ? `Planning decision validation failed: ${summary}` : undefined,
+    validationIssues,
+  );
 }
 
 export function parsePlanningJson(raw: string): AiPlanningDecision {
@@ -42,87 +121,38 @@ export function parsePlanningJson(raw: string): AiPlanningDecision {
     throw new PlanningJsonError(jsonError instanceof Error ? jsonError.message : undefined);
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new PlanningSchemaError('Malformed planning decision.');
+    throw new PlanningSchemaError('Planning decision validation failed: <root>: expected an object.', [{
+      path: [],
+      code: 'invalid_type',
+      message: 'Expected an object.',
+    }]);
   }
+
   const root = parsed as Record<string, unknown>;
-  const value = typeof root.decision === 'object' &&
+  const nestedDecision = typeof root.decision === 'object' &&
     root.decision !== null &&
     !Array.isArray(root.decision)
-    ? { ...root, ...(root.decision as Record<string, unknown>) }
+    ? root.decision as Record<string, unknown>
+    : undefined;
+  const outerFields = Object.fromEntries(Object.entries(root).filter(([key]) =>
+    key !== 'decision' && key !== 'toolOutput'));
+  const value = nestedDecision
+    ? { ...outerFields, ...nestedDecision }
     : root;
-  const actions = [
-    'respond_directly',
-    'execute_tool',
-    'execute_multiple_tools',
-    'request_clarification',
-    'require_approval',
-  ];
-  if (typeof value.action !== 'string' || !actions.includes(value.action)) {
-    throw new PlanningSchemaError('Malformed planning decision.');
-  }
-  const objectValue = (input: unknown): input is Record<string, unknown> =>
-    typeof input === 'object' && input !== null && !Array.isArray(input);
-  const tools = value.tools;
-  if (tools !== undefined && (!Array.isArray(tools) || tools.some((tool) =>
-    !objectValue(tool) ||
-    typeof tool.name !== 'string' ||
-    !objectValue(tool.arguments) ||
-    (tool.priority !== undefined && (!Number.isInteger(tool.priority) || (tool.priority as number) < 1)) ||
-    (tool.dependsOn !== undefined && (!Array.isArray(tool.dependsOn) || tool.dependsOn.some((name) => typeof name !== 'string'))) ||
-    (tool.requiresFullContent !== undefined && typeof tool.requiresFullContent !== 'boolean')
-  ))) {
-    throw new PlanningSchemaError('Malformed planner tool list.');
-  }
-  if (
-    (value.action === 'execute_tool' || value.action === 'require_approval') &&
-    typeof value.tool !== 'string' &&
-    (!Array.isArray(tools) || tools.length !== 1)
-  ) {
-    throw new PlanningSchemaError('Planning decision requires a tool name.');
-  }
-  if (value.action === 'execute_multiple_tools' && (!Array.isArray(tools) || tools.length === 0)) {
-    throw new PlanningSchemaError('Multiple-tool decisions require at least two tools.');
-  }
-  if (value.parameters !== undefined && !objectValue(value.parameters)) {
-    throw new PlanningSchemaError('Planning parameters must be an object.');
-  }
-  if (value.confidence !== undefined && (
-    typeof value.confidence !== 'number' ||
-    !Number.isFinite(value.confidence) ||
-    value.confidence < 0 ||
-    value.confidence > 1
-  )) {
-    throw new PlanningSchemaError('Planning confidence must be between zero and one.');
-  }
+  const result = planningDecisionSchema.safeParse(value);
+  if (!result.success) throw schemaErrorFromIssues(result.error.issues);
+
+  const decision = result.data;
   return {
-    action: value.action === 'execute_multiple_tools' && tools?.length === 1
-      ? 'execute_tool'
-      : value.action as AiPlanningDecision['action'],
-    ...(typeof value.objective === 'string' ? { objective: value.objective } : {}),
-    ...(Array.isArray(tools) ? {
-      tools: tools.map((tool) => {
-        const item = tool as Record<string, unknown>;
-        return {
-          name: item.name as string,
-          arguments: item.arguments as Record<string, unknown>,
-          ...(typeof item.priority === 'number' ? { priority: item.priority } : {}),
-          ...(Array.isArray(item.dependsOn) ? { dependsOn: item.dependsOn as string[] } : {}),
-          ...(typeof item.requiresFullContent === 'boolean'
-            ? { requiresFullContent: item.requiresFullContent }
-            : {}),
-        };
-      }),
-    } : {}),
-    ...(typeof value.tool === 'string' ? { tool: value.tool } : {}),
-    ...(objectValue(value.parameters) ? { parameters: value.parameters } : {}),
-    ...(typeof value.clarification === 'string' ? { clarification: value.clarification } : {}),
-    ...(typeof value.reason === 'string' ? { reason: value.reason } : {}),
-    ...(typeof value.confidence === 'number' ? { confidence: value.confidence } : {}),
-    ...(Array.isArray(value.entities) && value.entities.every((item) => typeof item === 'string')
-      ? { entities: value.entities as string[] }
-      : {}),
-    ...(Array.isArray(value.searchCriteria) && value.searchCriteria.every((item) => typeof item === 'string')
-      ? { searchCriteria: value.searchCriteria as string[] }
-      : {}),
+    action: decision.action,
+    ...(decision.objective !== undefined ? { objective: decision.objective } : {}),
+    ...(decision.tools !== undefined ? { tools: decision.tools } : {}),
+    ...(decision.tool !== undefined ? { tool: decision.tool } : {}),
+    ...(decision.parameters !== undefined ? { parameters: decision.parameters } : {}),
+    ...(decision.clarification !== undefined ? { clarification: decision.clarification } : {}),
+    ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+    ...(decision.confidence !== undefined ? { confidence: decision.confidence } : {}),
+    ...(decision.entities !== undefined ? { entities: decision.entities } : {}),
+    ...(decision.searchCriteria !== undefined ? { searchCriteria: decision.searchCriteria } : {}),
   };
 }

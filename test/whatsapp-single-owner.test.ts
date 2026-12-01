@@ -45,6 +45,9 @@ function createTestApp(options: { accountIdsConfigured?: boolean } = {}) {
     whatsappWebhookSecret: webhookSecret,
     whatsappVerifyToken: 'test-verify-token',
     ownerUserIdResolver: async () => '00000000-0000-4000-8000-000000000001',
+    bookingConversationService: {
+      handleMessage: async () => ({ handled: false }),
+    },
     googleAuthService: {
       beginAuthorization: async () => ({ state: 'test-state', authUrl: 'https://accounts.google.com/' }),
       completeAuthorization: async () => ({ connected: true }),

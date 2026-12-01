@@ -68,6 +68,29 @@ export const conversations = pgTable('conversations', {
   archivedAt: timestamp('archived_at', { withTimezone: true }),
 });
 
+export const whatsappBookingConversations = pgTable('whatsapp_booking_conversations', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  senderPhone: varchar('sender_phone', { length: 32 }).notNull(),
+  state: jsonb('state').$type<Record<string, unknown> | null>(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('whatsapp_booking_conversations_owner_sender_uidx')
+    .on(table.ownerUserId, table.senderPhone),
+]);
+
+export const whatsappProcessedMessages = pgTable('whatsapp_processed_messages', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  senderPhone: varchar('sender_phone', { length: 32 }).notNull(),
+  externalMessageId: varchar('external_message_id', { length: 255 }).notNull(),
+  response: text('response').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('whatsapp_processed_messages_owner_sender_external_uidx')
+    .on(table.ownerUserId, table.senderPhone, table.externalMessageId),
+]);
+
 export const messages = pgTable('messages', {
   id: uuid('id').primaryKey().defaultRandom(),
   conversationId: uuid('conversation_id').notNull().references(() => conversations.id),

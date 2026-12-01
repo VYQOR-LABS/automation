@@ -21,6 +21,35 @@ try {
   throw new Error('APP_TIME_ZONE must be a valid IANA time zone identifier.');
 }
 
+function validClockTime(value: string | undefined, defaultValue: string, name: string) {
+  const parsed = value ?? defaultValue;
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(parsed)) {
+    throw new Error(`${name} must use HH:MM format.`);
+  }
+  return parsed;
+}
+
+const bookingTimeWindows = {
+  morning: {
+    start: validClockTime(process.env.BOOKING_MORNING_START, '06:00', 'BOOKING_MORNING_START'),
+    end: validClockTime(process.env.BOOKING_MORNING_END, '12:00', 'BOOKING_MORNING_END'),
+  },
+  afternoon: {
+    start: validClockTime(process.env.BOOKING_AFTERNOON_START, '12:00', 'BOOKING_AFTERNOON_START'),
+    end: validClockTime(process.env.BOOKING_AFTERNOON_END, '18:00', 'BOOKING_AFTERNOON_END'),
+  },
+  evening: {
+    start: validClockTime(process.env.BOOKING_EVENING_START, '18:00', 'BOOKING_EVENING_START'),
+    end: validClockTime(process.env.BOOKING_EVENING_END, '22:00', 'BOOKING_EVENING_END'),
+  },
+} as const;
+
+for (const [period, window] of Object.entries(bookingTimeWindows)) {
+  if (window.start >= window.end) {
+    throw new Error(`The configured ${period} booking time window must end after it starts.`);
+  }
+}
+
 function positiveInteger(value: string | undefined, defaultValue: number, name: string) {
   const parsed = value === undefined ? defaultValue : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
@@ -110,6 +139,7 @@ export const config = {
   appName: process.env.APP_NAME ?? 'Vico AI',
   appBaseUrl,
   appTimeZone,
+  bookingTimeWindows,
   ...loadAiConfig(),
   embeddingModel: process.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
   whatsappApiVersion: process.env.WHATSAPP_API_VERSION ?? 'v25.0',

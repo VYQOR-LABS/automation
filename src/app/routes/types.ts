@@ -6,6 +6,7 @@ import type { GmailService } from '../../modules/google/gmail.service.js';
 import type { GoogleAuthService } from '../../modules/google/google.service.js';
 import type { MessagingService } from '../../modules/messaging/messaging.service.js';
 import type { WhatsAppService } from '../../modules/whatsapp/whatsapp.service.js';
+import type { BookingConversationService } from '../../modules/whatsapp/booking-conversation.service.js';
 import type { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
 
 export type GoogleAuthServiceContract = Pick<
@@ -28,6 +29,7 @@ export type AppRouteContext = {
   calendarService: CalendarService;
   gmailService: Pick<GmailService, 'listMessages' | 'getMessage' | 'sendMessage'>;
   whatsappService: WhatsAppService;
+  bookingConversationService: Pick<BookingConversationService, 'handleMessage'>;
   approvalService: ApprovalService;
   toolRegistry: ToolRegistry;
   validationErrorResponse: Record<string, unknown>;

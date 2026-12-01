@@ -15,6 +15,8 @@ import { MemoryService } from './modules/memory/memory.service.js';
 import { MessagingService } from './modules/messaging/messaging.service.js';
 import { ApprovalService } from './modules/tools/approval.service.js';
 import { WhatsAppService } from './modules/whatsapp/whatsapp.service.js';
+import { BookingConversationService } from './modules/whatsapp/booking-conversation.service.js';
+import { PostgresBookingConversationRepository } from './modules/whatsapp/booking-conversation.repository.js';
 import { getOrCreateWhatsAppOwnerUserId } from './modules/whatsapp/whatsapp-owner.service.js';
 import { registerAppTools } from './app/register-tools.js';
 import { createHttpServer } from './app/server.js';
@@ -72,6 +74,7 @@ export async function buildApp(
     whatsappVerifyToken?: string;
     ownerUserIdResolver?: () => Promise<string>;
     userTimeZoneResolver?: (userId: string) => Promise<string | undefined>;
+    bookingConversationService?: Pick<BookingConversationService, 'handleMessage'>;
   } = {},
 ) {
   const app = await createHttpServer();
@@ -113,6 +116,19 @@ export async function buildApp(
   const toolRegistry = registerAppTools(calendarService, gmailService);
 
   const messagingService = new MessagingService();
+  const bookingConversationService = dependencies.bookingConversationService ??
+    new BookingConversationService({
+      repository: new PostgresBookingConversationRepository(),
+      calendar: calendarService,
+      approval: approvalService,
+      resolveUserTimeZone: dependencies.userTimeZoneResolver ?? (async (userId) => {
+        const [user] = await db.select({ timeZone: users.timezone })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1);
+        return user?.timeZone ?? undefined;
+      }),
+    });
   const executionTrace = new ExecutionTraceService();
   const aiOrchestrator = new AiOrchestrator({
     memoryService,
@@ -188,6 +204,7 @@ export async function buildApp(
     calendarService,
     gmailService,
     whatsappService,
+    bookingConversationService,
     approvalService,
     toolRegistry,
     validationErrorResponse,

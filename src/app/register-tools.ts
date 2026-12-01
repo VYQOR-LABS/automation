@@ -309,17 +309,20 @@ export function registerAppTools(
           type: 'string',
           enum: ['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month'],
         },
+        date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+        durationMinutes: { type: 'integer', minimum: 1, maximum: 480 },
         preferenceText: { type: 'string', maxLength: 500 },
         preferredTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
         dayPart: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
       },
-      required: ['q'],
       additionalProperties: false,
     },
     validateInput: (input) => z.object({
-      q: z.string().trim().min(1).max(200),
+      q: z.string().trim().min(1).max(200).optional(),
       timeZone: optionalNonEmptyString(100),
       period: z.enum(['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month']).optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      durationMinutes: z.number().int().min(1).max(480).optional(),
       preferenceText: z.string().max(500).optional(),
       preferredTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
       dayPart: z.enum(['morning', 'afternoon', 'evening']).optional(),
@@ -345,10 +348,12 @@ export function registerAppTools(
       }).formatToParts(now);
       const dateValues = Object.fromEntries(today.map(({ type, value }) => [type, value]));
       const historicalEndDate = `${dateValues.year}-${dateValues.month}-${dateValues.day}`;
-      const query = String(input.q);
-      const normalizedQuery = normalizeSchedulingQuery(query);
+      const query = typeof input.q === 'string' ? input.q : undefined;
+      const normalizedQuery = query ? normalizeSchedulingQuery(query) : undefined;
       const period = (input.period ?? 'next_week') as SchedulingAvailabilityPeriod;
-      const periodBounds = getSchedulingPeriodDateBounds(period, timeZone, now);
+      const periodBounds = input.date
+        ? { startDate: String(input.date), endDate: String(input.date) }
+        : getSchedulingPeriodDateBounds(period, timeZone, now);
       const extractedPreferences = parseSchedulingPreferences(String(input.preferenceText ?? ''));
       const dayPart: 'morning' | 'afternoon' | 'evening' | undefined =
         input.dayPart === 'morning'
@@ -366,12 +371,14 @@ export function registerAppTools(
         ...(dayPart ? { dayPart } : {}),
       };
       const settled = await Promise.allSettled([
-        calendarService.listEvents({
-          startDate: '1970-01-01',
-          endDate: historicalEndDate,
-          timeZone,
-          q: normalizedQuery,
-        }, 2500),
+        query
+          ? calendarService.listEvents({
+              startDate: '1970-01-01',
+              endDate: historicalEndDate,
+              timeZone,
+              q: normalizedQuery,
+            }, 2500)
+          : Promise.resolve([]),
         calendarService.listEvents({
           ...periodBounds,
           timeZone,
@@ -396,6 +403,8 @@ export function registerAppTools(
         now,
         period,
         preferences,
+        typeof input.durationMinutes === 'number' ? input.durationMinutes : undefined,
+        typeof input.date === 'string' ? input.date : undefined,
       );
       const historicalError = branchError(historical);
       const nextWeekError = branchError(nextWeek);
@@ -416,14 +425,16 @@ export function registerAppTools(
         tool: 'calendar_scheduling_lookup',
         data: {
           query: {
-            q: query,
-            normalizedQ: normalizedQuery,
+            ...(query ? { q: query, normalizedQ: normalizedQuery } : {}),
             timeZone,
             availabilityPeriod: period,
             historicalStartDate: '1970-01-01',
             historicalEndDate,
             availabilityStartDate: periodBounds.startDate,
             availabilityEndDate: periodBounds.endDate,
+            ...(typeof input.durationMinutes === 'number'
+              ? { durationMinutes: input.durationMinutes }
+              : {}),
             ...preferences,
           },
           retrieval: {

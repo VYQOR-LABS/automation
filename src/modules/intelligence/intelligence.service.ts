@@ -1,7 +1,9 @@
 import type { MemoryRecord } from '../memory/memory.service.js';
+import { extractDurationMinutes } from '../ai/booking-fields.js';
 
 export type IntentCategory =
   | 'calendar_lookup'
+  | 'calendar_availability'
   | 'calendar_scheduling'
   | 'calendar_event_details'
   | 'birthday_lookup'
@@ -25,6 +27,13 @@ export type IntelligenceDecision = {
   tools: string[];
   entities: ExtractedEntity[];
   requestedPerson?: string;
+  booking?: {
+    attendee: 'authenticated_owner';
+    dateExpression?: string;
+    timePreference?: 'morning' | 'afternoon' | 'evening';
+    preferredTime?: string;
+    durationMinutes?: number;
+  };
   timeExpressions: string[];
   searchTerms: string[];
   confidence: number;
@@ -82,6 +91,9 @@ function extractRequestedPerson(message: string) {
     'message', 'newsletter', 'notification', 'recent', 'upcoming',
   ]);
   const patterns: Array<{ pattern: RegExp; oneWordPerson: boolean }> = [
+    { pattern: /\b(?:when\s+is|when\s+will)\s+(.+?)\s+(?:available|free|open)\b/, oneWordPerson: true },
+    { pattern: /\b(?:is|are|was|will|would)\s+(.+?)\s+(?:available|free|open)\b/, oneWordPerson: true },
+    { pattern: /\b(?:can|could)\s+(.+?)\s+(?:attend|join|make\s+it)\b/, oneWordPerson: true },
     { pattern: /\b(?:related to|connected to|involving|mentioning|discussing|about|regarding)\s+(.+?)(?=\s+(?:and\s+(?:tell|let|show|explain)|tell\s+me|what\s+it|when\s+was|whether|if)\b|[?.!,]|$)/, oneWordPerson: false },
     { pattern: /\b(?:from|by)\s+(.+?)(?=\s+(?:and|about|with|regarding|recently|today|yesterday|last|this|tell|find|search|check|look|show)\b|[?.!,]|$)/, oneWordPerson: true },
     { pattern: /\b(?:did|has|have)\s+(.+?)\s+(?:send|email|share|invite|write)\b/, oneWordPerson: true },
@@ -98,6 +110,7 @@ function extractRequestedPerson(message: string) {
       candidate.length <= 80 &&
       words.length <= 4 &&
       (words.length > 1 || oneWordPerson) &&
+      !words.some((word) => ['any', 'i', 'me', 'my', 'our', 'there', 'time', 'we', 'you'].includes(word)) &&
       !words.some((word) =>
         GENERIC_PERSON_WORDS.has(word) || genericEntityWords.has(word.toLowerCase()))
     ) {
@@ -105,6 +118,49 @@ function extractRequestedPerson(message: string) {
     }
   }
   return undefined;
+}
+
+function extractTimeExpressions(message: string) {
+  const patterns = [
+    /\bbetween\s+(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?|noon|midnight)\s+and\s+(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?|noon|midnight)\b/gi,
+    /\bin\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:minutes?|hours?|days?|weeks?)\b/gi,
+    /\bnext\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)\b/gi,
+    /\bthis\s+(?:weekend|week|morning|afternoon|evening)\b/gi,
+    /\b(?:today|tomorrow|yesterday|tonight|noon|midday|midnight|morning|afternoon|evening)\b/gi,
+    /\b(?:at|around|about|by)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b/gi,
+  ];
+  const found = new Map<number, string>();
+  for (const pattern of patterns) {
+    for (const match of message.matchAll(pattern)) {
+      if (match.index !== undefined) found.set(match.index, normalize(match[0]));
+    }
+  }
+  return [...found.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, expression]) => expression);
+}
+
+function extractBookingDateExpression(message: string) {
+  const expressions = [
+    /\b20\d{2}-\d{2}-\d{2}\b/i,
+    /\b(?:today|tomorrow|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)|this\s+weekend)\b/i,
+    /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?\b/i,
+    /\b\d{1,2}\/\d{1,2}\/20\d{2}\b/i,
+    /\b(?:(?:next|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i,
+  ];
+  const matches = expressions
+    .map((pattern) => pattern.exec(message))
+    .filter((match): match is RegExpExecArray => Boolean(match))
+    .sort((left, right) => left.index - right.index);
+  return matches[0]?.[0].toLowerCase();
+}
+
+function extractPreferredTime(message: string) {
+  const match = /\b(?:at|around|about|by)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
+  if (!match) return undefined;
+  let hour = Number(match[1]) % 12;
+  if (match[3]!.toLowerCase().startsWith('p')) hour += 12;
+  return `${String(hour).padStart(2, '0')}:${match[2] ?? '00'}`;
 }
 
 function levenshtein(a: string, b: string) {
@@ -159,8 +215,7 @@ export class IntelligenceService {
   understand(message: string, memory: MemoryRecord[] = []): IntelligenceDecision {
     const normalizedMessage = normalize(message);
     const lower = normalizedMessage;
-    const timeExpressions = ['today', 'tomorrow', 'next week', 'this week', 'tonight', 'yesterday']
-      .filter((expression) => lower.includes(expression));
+    const timeExpressions = extractTimeExpressions(message);
 
     const tools: string[] = [];
     let intent: IntentCategory = 'direct_conversation';
@@ -168,22 +223,34 @@ export class IntelligenceService {
       /\bemail invitation(s)?\b|\binvitations?\b|\bdid anyone (send|email)\b/.test(lower) ||
       /\b(?:did|has|have)\b.{0,80}\b(?:send|email|share|invite|write)\b/.test(lower);
     const calendarSource = /\b(on my|in my)?\s*calendar\b/.test(lower);
-    const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,100}\b(?:meeting|session|appointment|event)\b|\b(?:meeting|session)\b.{0,80}\b(?:next week|tomorrow|this week|schedule|arrange|book)\b/i
+    const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,120}\b(?:meeting|session|appointment|event)\b|\b(?:meeting|appointment)\b.{0,100}\bwhen\s+(?:both|everyone|all)\b/i
       .test(message);
-    const asksPersonalSchedule = /\b(what|which|do i have|am i)\b.*\b(meetings?|appointments?|events?|schedule)\b/.test(lower);
+    const asksPersonalSchedule = /\b(what|which|do i have|am i|show me)\b.*\b(meetings?|appointments?|events?|schedule|scheduled)\b/.test(lower);
+    const calendarAvailability = /\b(?:available|availability|free|open)\b|\bfree time\b|\bsuitable time\b|\b(?:attend|join|make it)\b.{0,80}\b(?:meeting|appointment|event)\b/.test(lower);
+    const calendarEventDetails = /\b(?:details?|location|organizer|attendees?|participants?)\b.{0,80}\b(?:meeting|appointment|event)\b|\b(?:meeting|appointment|event)\b.{0,80}\b(?:details?|location|organizer|attendees?|participants?)\b/.test(lower);
+    const asksCalendarLookup = calendarSource ||
+      asksPersonalSchedule ||
+      /\b(?:meetings?|appointments?|events?|calendar events?|what is on my calendar|upcoming|coming up)\b/.test(lower) ||
+      /\banything\s+scheduled\b/.test(lower);
     const explicitBirthday = /\bbirthday\b|\bbday\b/.test(lower);
 
     if (emailSource) {
       intent = 'gmail_search';
       tools.push('gmail_search');
       if (calendarSource) tools.push('calendar_lookup');
-    } else if (calendarScheduling && calendarSource) {
-      intent = 'calendar_scheduling';
-      tools.push('calendar_scheduling_lookup');
     } else if (explicitBirthday) {
       intent = 'birthday_lookup';
       tools.push('calendar_lookup');
-    } else if (calendarSource || asksPersonalSchedule) {
+    } else if (calendarScheduling) {
+      intent = 'calendar_scheduling';
+      tools.push('calendar_scheduling_lookup');
+    } else if (calendarEventDetails) {
+      intent = 'calendar_event_details';
+      tools.push('calendar_lookup');
+    } else if (calendarAvailability) {
+      intent = 'calendar_availability';
+      tools.push('calendar_lookup');
+    } else if (asksCalendarLookup) {
       intent = 'calendar_lookup';
       tools.push('calendar_lookup');
     } else if (/\bremember\b|\bmemory\b|what do you know about/.test(lower)) {
@@ -194,6 +261,23 @@ export class IntelligenceService {
     const entities = this.extractEntities(lower, memory, message);
     const searchTerms = this.buildSearchTerms(lower, entities);
     const requestedPerson = extractRequestedPerson(lower);
+    const booking = intent === 'calendar_scheduling'
+      ? {
+          attendee: 'authenticated_owner' as const,
+          ...(extractBookingDateExpression(message)
+            ? { dateExpression: extractBookingDateExpression(message)! }
+            : {}),
+          ...(lower.match(/\b(morning|afternoon|evening)\b/)?.[1]
+            ? { timePreference: lower.match(/\b(morning|afternoon|evening)\b/)![1] as 'morning' | 'afternoon' | 'evening' }
+            : {}),
+          ...(extractPreferredTime(message)
+            ? { preferredTime: extractPreferredTime(message)! }
+            : {}),
+          ...(extractDurationMinutes(message) !== undefined
+            ? { durationMinutes: extractDurationMinutes(message)! }
+            : {}),
+        }
+      : undefined;
     if (requestedPerson) {
       if (!entities.some((entity) =>
         entity.kind === 'person' && normalize(entity.original) === normalize(requestedPerson))) {
@@ -234,6 +318,7 @@ export class IntelligenceService {
       tools,
       entities,
       ...(requestedPerson ? { requestedPerson } : {}),
+      ...(booking ? { booking } : {}),
       timeExpressions,
       searchTerms,
       confidence,
@@ -261,8 +346,25 @@ export class IntelligenceService {
       if (stop.has(normalizedWord) || /^\d/.test(word)) continue;
 
       const candidates: Array<{ value: string; confidence: number; evidence: string }> = [];
+      const knownNameMatches = [...knownNames].filter((known) =>
+        normalize(known).split(' ').includes(normalizedWord));
+      for (const known of knownNameMatches) {
+        const parts = normalize(known).split(' ');
+        candidates.push({
+          value: known,
+          confidence: parts.length > 1 ? 0.88 : 1,
+          evidence: 'matches a person name in established memory context',
+        });
+      }
       for (const [alias, names] of Object.entries(ALIASES)) {
-        if (normalizedWord === alias || fuzzySimilarity(normalizedWord, alias) >= 0.72) {
+        if (normalizedWord === alias && knownNameMatches.length > 0) continue;
+        if (normalizedWord === alias && alias !== 'madam') {
+          candidates.push({
+            value: normalizedWord,
+            confidence: 1,
+            evidence: `exact name match for ${word}`,
+          });
+        } else if (normalizedWord === alias || fuzzySimilarity(normalizedWord, alias) >= 0.72) {
           for (const name of names) candidates.push({ value: name, confidence: fuzzySimilarity(normalizedWord, name), evidence: `name or alias match for ${word}` });
         }
       }
@@ -291,6 +393,9 @@ export class IntelligenceService {
       'have', 'hello', 'hey', 'highlight', 'how', 'identify', 'look', 'please',
       'rank', 'recent', 'review', 'search', 'show', 'summarize', 'summarise',
       'tell', 'what', 'when', 'where', 'which', 'who', 'would',
+      'vico', 'schedule', 'arrange', 'book', 'plan', 'meeting', 'appointment',
+      'session', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday',
+      'saturday', 'sunday', 'am', 'pm',
       'a', 'an', 'and', 'are', 'as', 'be', 'can', 'do', 'for', 'i', 'if',
       'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'so', 'than',
       'the', 'there', 'this', 'to', 'we', 'you',

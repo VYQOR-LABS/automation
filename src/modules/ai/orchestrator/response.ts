@@ -12,6 +12,7 @@ import {
 } from './contextual-analysis.js';
 import { elapsedMs } from './utils.js';
 import type { ExecutionTraceService } from '../../observability/execution-trace.service.js';
+import { IntelligenceService } from '../../intelligence/intelligence.service.js';
 
 type ResponseDependencies = {
   aiProvider: AiProvider;
@@ -76,7 +77,11 @@ function formatAllDayEnd(value: unknown) {
   }).format(parsed);
 }
 
-function createCalendarFallback(rawToolResults: unknown[] | undefined, rawToolResult: unknown) {
+function createCalendarFallback(
+  rawToolResults: unknown[] | undefined,
+  rawToolResult: unknown,
+  message = '',
+) {
   const results = rawToolResults ?? [rawToolResult];
   if (results.length !== 1) return undefined;
   for (const result of results) {
@@ -85,13 +90,17 @@ function createCalendarFallback(rawToolResults: unknown[] | undefined, rawToolRe
     const events = result.data.events.filter(isRecord) as CalendarFallbackEvent[];
     const query = isRecord(result.data.query) ? result.data.query : {};
     const timeZone = typeof query.timeZone === 'string' ? query.timeZone : config.appTimeZone;
+    const requestedPerson = new IntelligenceService().understand(message).requestedPerson;
+    const personAvailabilityLimitation = requestedPerson
+      ? ` I checked only the connected primary calendar, not a calendar verified as ${requestedPerson}'s, so this does not establish ${requestedPerson}'s availability.`
+      : '';
     const period = typeof query.startDate === 'string'
       ? `date range ${query.startDate}${typeof query.endDate === 'string' && query.endDate !== query.startDate ? ` to ${query.endDate}` : ''}`
       : typeof query.period === 'string'
         ? query.period.replaceAll('_', ' ')
         : 'requested period';
     if (events.length === 0) {
-      return `I couldn't find any calendar events in the requested period${period === 'requested period' ? '' : ` (${period})`}.`;
+      return `I couldn't find any calendar events in the requested period${period === 'requested period' ? '' : ` (${period})`}.${personAvailabilityLimitation}`;
     }
 
     const lines = events.slice(0, 10).map((event) => {
@@ -121,7 +130,7 @@ function createCalendarFallback(rawToolResults: unknown[] | undefined, rawToolRe
       return `- ${title} - ${date}${location}${organizer}${response}${status}`;
     });
     const remaining = events.length - lines.length;
-    return `Here ${events.length === 1 ? 'is' : 'are'} your calendar event${events.length === 1 ? '' : 's'} for ${period}:\n${lines.join('\n')}${remaining > 0 ? `\n...and ${remaining} more.` : ''}`;
+    return `Here ${events.length === 1 ? 'is' : 'are'} your calendar event${events.length === 1 ? '' : 's'} for ${period}:\n${lines.join('\n')}${remaining > 0 ? `\n...and ${remaining} more.` : ''}${personAvailabilityLimitation}`;
   }
   return undefined;
 }
@@ -224,7 +233,7 @@ function createDeterministicToolResponse(
       return `I couldn't find any ${recent}emails${sender ? ` from ${sender}` : ''} in your connected Gmail account.`;
     }
     if (state.tool === 'calendar_lookup') {
-      return createCalendarFallback([result], undefined);
+      return createCalendarFallback([result], undefined, message);
     }
     if (state.tool === 'memory_search') {
       return "I couldn't find anything relevant in your saved context.";

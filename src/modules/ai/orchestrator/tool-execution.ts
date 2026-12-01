@@ -57,6 +57,46 @@ function localDateString(date: Date, timeZone: string) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+function getRelativeCalendarDate(message: string, timeZone: string, now = new Date()) {
+  const weekdayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const nextWeekday = /\bnext\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(message);
+  if (nextWeekday?.[1]) {
+    const currentDate = localDateString(now, timeZone);
+    const [year, month, day] = currentDate.split('-').map(Number);
+    const currentWeekday = new Date(Date.UTC(year!, month! - 1, day!)).getUTCDay();
+    const targetWeekday = weekdayNames.indexOf(nextWeekday[1].toLowerCase());
+    const daysAhead = (targetWeekday - currentWeekday + 7) % 7 || 7;
+    const target = new Date(Date.UTC(year!, month! - 1, day! + daysAhead));
+    return target.toISOString().slice(0, 10);
+  }
+
+  const relativeHours = /\bin\s+(two|three|four|five|six|seven|eight|nine|ten|\d+)\s+hours?\b/i.exec(message);
+  if (relativeHours?.[1]) {
+    const words: Record<string, number> = {
+      one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+    };
+    const hours = words[relativeHours[1].toLowerCase()] ?? Number(relativeHours[1]);
+    if (Number.isSafeInteger(hours) && hours > 0) {
+      return localDateString(new Date(now.getTime() + hours * 60 * 60 * 1000), timeZone);
+    }
+  }
+
+  if (
+    /\b(?:today|tomorrow|yesterday|this weekend|this week|next week|last week|this month|next month|last month)\b/i.test(message)
+  ) {
+    return undefined;
+  }
+
+  if (
+    /\b(?:at|around|about|by)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b/i.test(message) ||
+    /\b(?:noon|midday|midnight)\b/i.test(message) ||
+    /\bbetween\s+(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?|noon|midnight)\s+and\s+(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?|noon|midnight)\b/i.test(message)
+  ) {
+    return localDateString(now, timeZone);
+  }
+  return undefined;
+}
+
 function resolveCalendarScope(
   message: string,
   arguments_: Record<string, unknown>,
@@ -96,6 +136,7 @@ function resolveCalendarScope(
       adjustments.push('removed_unrequested_date_range');
     }
 
+    const relativeDate = getRelativeCalendarDate(message, timeZone);
     const requestedPeriod = /\bthis weekend\b/i.test(message) ? 'this_weekend'
       : /\bthis morning\b/i.test(message) ? 'this_morning'
         : /\bthis afternoon\b/i.test(message) ? 'this_afternoon'
@@ -111,7 +152,12 @@ function resolveCalendarScope(
                             : /\btoday\b/i.test(message) ? 'today'
                               : /\b(?:closest|nearest|upcoming)\b/i.test(message) ? 'upcoming'
                                 : undefined;
-    if (requestedPeriod) {
+    if (relativeDate) {
+      resolved.startDate = relativeDate;
+      resolved.endDate = relativeDate;
+      delete resolved.period;
+      adjustments.push('resolved_relative_time_to_local_date');
+    } else if (requestedPeriod) {
       if (resolved.period !== requestedPeriod) {
         adjustments.push(`period:${String(resolved.period ?? 'omitted')}->${requestedPeriod}`);
       }

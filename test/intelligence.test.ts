@@ -13,6 +13,138 @@ test('recognizes exact birthday lookup and calendar retrieval terms', () => {
   assert.ok(result.searchTerms.includes('maryam'));
 });
 
+test('classifies natural-language availability, calendar, email, memory, and direct requests', () => {
+  const cases = [
+    {
+      message: 'hello is wilfred available in the noon',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      person: 'wilfred',
+      time: 'noon',
+    },
+    {
+      message: 'Is Wilfred free tomorrow?',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      person: 'wilfred',
+      time: 'tomorrow',
+    },
+    {
+      message: 'Can Mary attend a meeting this afternoon?',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      person: 'mary',
+      time: 'this afternoon',
+    },
+    {
+      message: 'When is John available?',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      person: 'john',
+    },
+    {
+      message: 'Do I have any free time today?',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      time: 'today',
+    },
+    {
+      message: 'Check whether I am available at 2 PM',
+      intent: 'calendar_availability',
+      tools: ['calendar_lookup'],
+      time: 'at 2 pm',
+    },
+    {
+      message: 'What meetings do I have tomorrow?',
+      intent: 'calendar_lookup',
+      tools: ['calendar_lookup'],
+      time: 'tomorrow',
+    },
+    {
+      message: 'What is the location of my meeting tomorrow?',
+      intent: 'calendar_event_details',
+      tools: ['calendar_lookup'],
+      time: 'tomorrow',
+    },
+    {
+      message: 'Search my emails about PayAssure',
+      intent: 'gmail_search',
+      tools: ['gmail_search'],
+    },
+    {
+      message: 'What do you remember about my project?',
+      intent: 'memory_search',
+      tools: ['memory_search'],
+    },
+    {
+      message: 'Hello VICO, how are you?',
+      intent: 'direct_conversation',
+      tools: [],
+    },
+  ] as const;
+
+  for (const example of cases) {
+    const result = intelligence.understand(example.message);
+    assert.equal(result.intent, example.intent, example.message);
+    assert.deepEqual(result.tools, example.tools, example.message);
+    if ('person' in example) assert.equal(result.requestedPerson, example.person);
+    if ('time' in example) assert.ok(result.timeExpressions.includes(example.time), example.message);
+  }
+});
+
+test('extracts natural time phrases without treating them as people', () => {
+  for (const expression of [
+    'noon',
+    'midnight',
+    'this morning',
+    'this afternoon',
+    'this weekend',
+    'next Monday',
+    'next week',
+    'in two hours',
+    'at 2 PM',
+    'between 10 AM and noon',
+  ]) {
+    const result = intelligence.understand(`Check my availability ${expression}.`);
+    assert.ok(
+      result.timeExpressions.includes(expression.toLowerCase()),
+      `Missing time expression: ${expression}`,
+    );
+    assert.equal(result.requestedPerson, undefined);
+  }
+});
+
+test('recognizes scheduling intent without requiring an explicit calendar keyword', () => {
+  for (const message of [
+    'Schedule a meeting with Mary tomorrow at 10 AM.',
+    'Arrange an appointment next Friday.',
+    'Book a meeting when both participants are available.',
+  ]) {
+    const result = intelligence.understand(message);
+    assert.equal(result.intent, 'calendar_scheduling', message);
+    assert.deepEqual(result.tools, ['calendar_scheduling_lookup'], message);
+  }
+});
+
+test('asks for clarification when memory contains multiple people with the requested name', () => {
+  const memory = [
+    { factText: 'Wilfred Smith is a coworker.' },
+    { factText: 'Wilfred Jones is a client.' },
+  ].map((record, index) => ({
+    id: `memory-${index}`,
+    userId: 'user-1',
+    factText: record.factText,
+    memoryDomain: 'work' as const,
+    confidence: 0.9,
+    sourceType: 'conversation',
+    createdAt: new Date(0).toISOString(),
+  }));
+  const result = intelligence.understand('Is Wilfred available tomorrow?', memory);
+
+  assert.equal(result.clarificationRequired, true);
+  assert.match(result.clarification ?? '', /Wilfred Smith or Wilfred Jones/);
+});
+
 test('recognizes future meeting scheduling based on historical calendar patterns', () => {
   const result = intelligence.understand(
     "I think it's time we had another session with the AutoNest team. Check my calendar and see when we last met. I'd like to schedule another session next week, preferably at the same time we usually meet if that time is still available. Let me know what works best before adding anything to my calendar.",

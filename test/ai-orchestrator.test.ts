@@ -24,6 +24,25 @@ function plannedTool(tool: string): NonNullable<AiProvider['planRequest']> {
   });
 }
 
+test('memory search matches natural-language questions by meaningful terms', async () => {
+  const memoryService = new MemoryService();
+  await memoryService.addMemory({
+    userId: 'user-1',
+    factText: 'The PayAssure project is preparing a merchant onboarding launch.',
+  });
+  await memoryService.addMemory({
+    userId: 'user-2',
+    factText: 'The project is about a school garden.',
+  });
+
+  const matches = await memoryService.search(
+    'user-1',
+    'What do you remember about my project?',
+  );
+  assert.equal(matches.length, 1);
+  assert.match(matches[0]?.factText ?? '', /PayAssure/);
+});
+
 test('executes a low-risk tool before Ollama and sends its structured result with memory', async (t) => {
   let requestBody: Record<string, unknown> | undefined;
   const sequence: string[] = [];

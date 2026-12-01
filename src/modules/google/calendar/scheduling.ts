@@ -2,6 +2,7 @@ import {
   getCalendarLookupTimeRange,
   type CalendarLookupPeriod,
 } from './time-range.js';
+import { config } from '../../../config.js';
 
 export type SchedulingAvailabilityPeriod =
   | 'tomorrow'
@@ -86,6 +87,11 @@ function mostFrequent<T>(counts: Map<T, number>) {
     .map(([value]) => value);
 }
 
+function configuredMinutes(value: string) {
+  const [hours, minutes] = value.split(':').map(Number);
+  return hours! * 60 + minutes!;
+}
+
 export function normalizeSchedulingQuery(query: string) {
   const normalized = query
     .trim()
@@ -143,6 +149,8 @@ export function analyzeCalendarSchedulingEvents(
   now = new Date(),
   availabilityPeriod: SchedulingAvailabilityPeriod = 'next_week',
   preferences: SchedulingPreferences = {},
+  requestedDurationMinutes?: number,
+  availabilityDate?: string,
 ) {
   const historical = [...new Map(historicalEvents.map((event) => [event.id, event])).values()]
     .filter((event) => {
@@ -191,7 +199,9 @@ export function analyzeCalendarSchedulingEvents(
       count,
     }));
 
-  const bounds = getSchedulingPeriodDateBounds(availabilityPeriod, timeZone, now);
+  const bounds = availabilityDate
+    ? { startDate: availabilityDate, endDate: availabilityDate }
+    : getSchedulingPeriodDateBounds(availabilityPeriod, timeZone, now);
   const firstDate = bounds.startDate;
   const endDate = new Date(`${bounds.endDate}T00:00:00.000Z`);
   endDate.setUTCDate(endDate.getUTCDate() + 1);
@@ -213,20 +223,20 @@ export function analyzeCalendarSchedulingEvents(
     ? Number(preferences.preferredTime.slice(0, 2)) * 60 +
       Number(preferences.preferredTime.slice(3, 5))
     : undefined;
-  const dayPartBounds = preferences.dayPart === 'morning'
-    ? { start: 6 * 60, end: 12 * 60 }
-    : preferences.dayPart === 'evening'
-      ? { start: 18 * 60, end: 22 * 60 }
-      : preferences.dayPart === 'afternoon'
-        ? { start: 12 * 60, end: 18 * 60 }
-        : preferredMinute === undefined
-          ? { start: 8 * 60, end: 18 * 60 }
-          : {
-              start: Math.max(6 * 60, preferredMinute - 2 * 60),
-              end: Math.min(22 * 60, preferredMinute + 2 * 60 + 30),
-            };
+  const dayPartBounds = preferences.dayPart
+    ? {
+        start: configuredMinutes(config.bookingTimeWindows[preferences.dayPart].start),
+        end: configuredMinutes(config.bookingTimeWindows[preferences.dayPart].end),
+      }
+    : preferredMinute === undefined
+      ? { start: 8 * 60, end: 18 * 60 }
+      : {
+          start: Math.max(6 * 60, preferredMinute - 2 * 60),
+          end: Math.min(22 * 60, preferredMinute + 2 * 60 + 30),
+        };
 
-  if (preferredMinutes.length > 0 && observedDurationMinutes) {
+  const durationMinutes = requestedDurationMinutes ?? observedDurationMinutes;
+  if ((preferredMinutes.length > 0 || requestedDurationMinutes) && durationMinutes) {
     const starts = [...new Set([
       ...Array.from(
         { length: Math.ceil((dayPartBounds.end - dayPartBounds.start) / 30) },
@@ -236,7 +246,7 @@ export function analyzeCalendarSchedulingEvents(
     ])]
     .filter((minute) =>
       minute >= dayPartBounds.start &&
-      minute + observedDurationMinutes <= dayPartBounds.end)
+      minute + durationMinutes <= dayPartBounds.end)
       .sort((left, right) => left - right);
     for (let date = new Date(startDateValue); date < endDateValue; date.setUTCDate(date.getUTCDate() + 1)) {
       const dateString = date.toISOString().slice(0, 10);
@@ -244,17 +254,17 @@ export function analyzeCalendarSchedulingEvents(
         .format(zonedDateTime(dateString, 12 * 60, timeZone));
       for (const minuteOfDay of starts) {
         const start = zonedDateTime(dateString, minuteOfDay, timeZone);
-        const end = start + observedDurationMinutes * 60_000;
+        const end = start + durationMinutes * 60_000;
         if (conflictEvents.some(({ interval }) => interval.start < end && interval.end > start)) {
           continue;
         }
         candidateSlots.push({
           date: dateString,
           time: `${String(Math.floor(minuteOfDay / 60)).padStart(2, '0')}:${String(minuteOfDay % 60).padStart(2, '0')}`,
-          durationMinutes: observedDurationMinutes,
+          durationMinutes,
           matchesPreferredWeekday: preferredWeekdays.includes(weekday),
           offsetFromPreferredMinutes: Math.min(
-            ...[preferredMinute ?? Number.POSITIVE_INFINITY, ...preferredMinutes]
+            ...[...(preferredMinute === undefined ? [] : [preferredMinute]), ...preferredMinutes]
               .map((preferred) => Math.abs(preferred - minuteOfDay)),
           ),
         });
@@ -270,7 +280,7 @@ export function analyzeCalendarSchedulingEvents(
 
   const mostFrequentStartTimes = preferredMinutes.map((minuteOfDay) =>
     `${String(Math.floor(minuteOfDay / 60)).padStart(2, '0')}:${String(minuteOfDay % 60).padStart(2, '0')}`);
-  const preferredTimeConflicts = preferredMinute === undefined || !observedDurationMinutes
+  const preferredTimeConflicts = preferredMinute === undefined || !durationMinutes
     ? []
     : Array.from({ length: Math.round(
         (endDateValue.getTime() - startDateValue.getTime()) / 86_400_000,
@@ -279,7 +289,7 @@ export function analyzeCalendarSchedulingEvents(
         date.setUTCDate(date.getUTCDate() + offset);
         const dateString = date.toISOString().slice(0, 10);
         const start = zonedDateTime(dateString, preferredMinute, timeZone);
-        const end = start + observedDurationMinutes * 60_000;
+        const end = start + durationMinutes * 60_000;
         return conflictEvents
           .filter(({ interval }) => interval.start < end && interval.end > start)
           .map(({ event }) => ({
@@ -305,6 +315,7 @@ export function analyzeCalendarSchedulingEvents(
     mostFrequentStartTimes,
     preferredTime: preferences.preferredTime,
     preferredDayPart: preferences.dayPart,
+    ...(requestedDurationMinutes ? { requestedDurationMinutes } : {}),
     ...(observedDurationMinutes ? {
       observedDurationMinutes,
       durationSampleCount,
@@ -315,7 +326,7 @@ export function analyzeCalendarSchedulingEvents(
     candidateSlots: candidateSlots.slice(0, 5),
     conflicts: preferredTimeConflicts,
     availabilityMeaning: 'No calendar event overlaps the proposed interval; participant availability and personal working hours were not checked.',
-    ...(observedDurationMinutes ? {} : {
+    ...(observedDurationMinutes || requestedDurationMinutes ? {} : {
       durationLimitation: 'No single historical meeting duration could be established; ask the user for duration before proposing a time.',
     }),
   };

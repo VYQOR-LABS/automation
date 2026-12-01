@@ -20,6 +20,7 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
     calendarService,
     gmailService,
     whatsappService,
+    bookingConversationService,
     approvalService,
     toolRegistry,
     validationErrorResponse,
@@ -27,6 +28,7 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
   const ingestMessageSchema = z.object({
     phone: z.string().min(1),
     content: z.string().min(1),
+    messageId: z.string().min(1).max(255).optional(),
   });
   api.post(
     '/api/messages/ingest',
@@ -42,6 +44,7 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
           properties: {
             phone: { type: 'string', minLength: 1, description: 'Sender phone number.', example: '+15551234567' },
             content: { type: 'string', minLength: 1, description: 'Text content of the message.', example: 'What is on my calendar today?' },
+            messageId: { type: 'string', minLength: 1, maxLength: 255, description: 'Optional upstream message ID used for webhook idempotency.' },
           },
           required: ['phone', 'content'],
           example: {
@@ -105,8 +108,30 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
         return reply.code(401).send({ error: 'invalid_webhook_signature' });
       }
       logger.info({ contentLength: data.content.length }, 'Ingesting signed WhatsApp message');
-      const ingested = await messagingService.ingestMessage(data);
+      const ingested = await messagingService.ingestMessage({
+        phone: data.phone,
+        content: data.content,
+      });
       const ownerUserId = await requireAppOwnerUserId();
+      const booking = await bookingConversationService.handleMessage({
+        ownerUserId,
+        senderPhone: data.phone,
+        message: data.content,
+        ...(data.messageId ? { messageId: data.messageId } : {}),
+      });
+      if (booking.handled) {
+        if (booking.response) {
+          await whatsappService.sendTextMessage(data.phone, booking.response);
+        }
+        return {
+          ...ingested,
+          ai: {
+            response: booking.response,
+            workflowStatus: booking.pending ? 'pending' : 'completed',
+            intent: 'calendar_scheduling',
+          },
+        };
+      }
       const processed = await aiOrchestrator.process({
         userId: ownerUserId,
         phone: data.phone,

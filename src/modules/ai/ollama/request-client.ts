@@ -4,6 +4,7 @@ import { logger } from '../../../lib/logger.js';
 import {
   AI_SYSTEM_PROMPT,
   AiProviderError,
+  PlanningSchemaError,
   type AiProviderInput,
   type AiProviderResponse,
   type AiPlanningResponse,
@@ -188,7 +189,9 @@ export class OllamaRequestClient {
             queueWaitMs,
             requestDurationMs: Date.now() - requestStartedAt,
             responseLength: raw.length,
-            responseSample: raw.slice(0, 500),
+            ...(error instanceof PlanningSchemaError
+              ? { validationIssues: error.issues }
+              : {}),
           }, 'Ollama planning response rejected');
           throw error;
         }

@@ -1,4 +1,5 @@
 import { and, eq, sql } from 'drizzle-orm';
+import { config } from '../../config.js';
 import { db } from '../../db/client.js';
 import { logger } from '../../lib/logger.js';
 import { integrationAccounts, users } from '../../db/schema.js';
@@ -50,6 +51,7 @@ export async function getOrCreateWhatsAppOwnerUserId(
         .values({
           fullName: 'WhatsApp Business Owner',
           displayName: 'WhatsApp Business Owner',
+          timezone: config.appTimeZone,
         })
         .returning({ id: users.id });
       if (!owner) {
@@ -72,6 +74,7 @@ export async function getOrCreateWhatsAppOwnerUserId(
       .values({
         fullName: 'WhatsApp Business Owner',
         displayName: 'WhatsApp Business Owner',
+        timezone: config.appTimeZone,
       })
       .returning({ id: users.id });
     if (!owner) {

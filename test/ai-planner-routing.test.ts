@@ -217,26 +217,44 @@ function createRegistry(options: {
     risk: 'low',
     parameters: {
       type: 'object',
-      properties: { q: { type: 'string' }, timeZone: { type: 'string' } },
-      required: ['q'],
+      properties: {
+        q: { type: 'string' },
+        timeZone: { type: 'string' },
+        period: { type: 'string', enum: ['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month'] },
+        durationMinutes: { type: 'integer', minimum: 1, maximum: 480 },
+        preferenceText: { type: 'string' },
+        preferredTime: { type: 'string' },
+        dayPart: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
+      },
       additionalProperties: false,
     },
     validateInput(input) {
       return z.object({
-        q: z.string().min(1),
+        q: z.string().min(1).optional(),
         timeZone: z.string().optional(),
+        period: z.enum(['tomorrow', 'this_week', 'this_weekend', 'next_week', 'next_month']).optional(),
+        durationMinutes: z.number().int().min(1).max(480).optional(),
+        preferenceText: z.string().max(500).optional(),
+        preferredTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+        dayPart: z.enum(['morning', 'afternoon', 'evening']).optional(),
       }).strict().parse(input);
     },
     async execute(input) {
       options.calls.push('calendar_scheduling_lookup');
       options.schedulingInputs?.push(input);
+      const requestedDuration = typeof input.durationMinutes === 'number'
+        ? input.durationMinutes
+        : undefined;
+      const period = typeof input.period === 'string' ? input.period : 'next_week';
+      const date = period === 'tomorrow' ? '2026-12-02' : '2026-12-08';
       return {
         tool: 'calendar_scheduling_lookup',
         success: true,
         data: {
           query: {
             timeZone: 'Africa/Nairobi',
-            availabilityPeriod: 'next_week',
+            availabilityPeriod: period,
+            ...(requestedDuration ? { durationMinutes: requestedDuration } : {}),
           },
           retrieval: {
             historicalStatus: 'completed',
@@ -244,8 +262,8 @@ function createRegistry(options: {
             partial: false,
           },
           period: {
-            start: '2026-12-07',
-            end: '2026-12-13',
+            start: period === 'tomorrow' ? date : '2026-12-07',
+            end: period === 'tomorrow' ? date : '2026-12-13',
             timeZone: 'Africa/Nairobi',
           },
           historicalEventCount: 1,
@@ -259,13 +277,13 @@ function createRegistry(options: {
             start: '2026-11-24T11:00:00Z',
           },
           mostFrequentStartTimes: ['14:00'],
-          durationEvidence: 'single_observation',
-          durationSampleCount: 1,
-          observedDurationMinutes: 60,
+          durationEvidence: requestedDuration ? 'requested' : 'single_observation',
+          ...(requestedDuration ? {} : { durationSampleCount: 1 }),
+          observedDurationMinutes: requestedDuration ?? 60,
           availabilityEventCount: 0,
           availabilityEvents: [],
           conflicts: [],
-          candidateSlots: [{ date: '2026-12-08', time: '14:00', durationMinutes: 60 }],
+          candidateSlots: [{ date, time: '14:00', durationMinutes: requestedDuration ?? 60 }],
         },
       };
     },
@@ -454,6 +472,32 @@ test('historical-pattern scheduling executes read-only Calendar retrieval before
   assert.match(result.response, /Would you like me to schedule one of these times/);
   assert.match(result.response, /Available options/);
   assert.doesNotMatch(result.response, /couldn't reliably summarize/);
+});
+
+test('booking availability facts survive planner clarification and reach scheduling lookup', async () => {
+  const calls: string[] = [];
+  const schedulingInputs: Array<Record<string, unknown>> = [];
+  const provider = fixedPlanner({
+    action: 'request_clarification',
+    clarification: 'Who or what is the meeting about, and how long should it be?',
+  }, calls);
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, schedulingInputs }),
+    async () => 'Africa/Nairobi',
+  ).process({
+    userId: 'owner-1',
+    message: 'hi wilfred, i wanted to book a session with you tomorrow in the afternoon are you available for a 15minutes session?',
+  });
+
+  assert.deepEqual(calls, ['planner', 'calendar_scheduling_lookup', 'synthesis']);
+  assert.equal(schedulingInputs.length, 1);
+  assert.equal(schedulingInputs[0]?.q, undefined);
+  assert.equal(schedulingInputs[0]?.period, 'tomorrow');
+  assert.equal(schedulingInputs[0]?.dayPart, 'afternoon');
+  assert.equal(schedulingInputs[0]?.durationMinutes, 15);
+  assert.doesNotMatch(result.response, /how long should (?:the )?session be/i);
+  assert.match(result.response, /15-minute/i);
 });
 
 test('only relevance-ranked Gmail messages are forwarded to synthesis', async () => {
@@ -889,6 +933,64 @@ test('Calendar scope normalization maps supported natural-language periods and e
       assert.equal(calendarInputs[0]?.q, undefined);
     });
   }
+});
+
+test('resolves a named weekday and clock time using the saved user timezone', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const timeZone = 'America/Los_Angeles';
+  const localToday = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  const [year, month, day] = localToday.split('-').map(Number);
+  const weekday = new Date(Date.UTC(year!, month! - 1, day!)).getUTCDay();
+  const daysAhead = (1 - weekday + 7) % 7 || 7;
+  const nextMonday = new Date(Date.UTC(year!, month! - 1, day! + daysAhead))
+    .toISOString()
+    .slice(0, 10);
+
+  await createOrchestrator(
+    fixedPlanner({
+      action: 'execute_tool',
+      tool: 'calendar_lookup',
+      tools: [{
+        name: 'calendar_lookup',
+        arguments: { period: 'upcoming' },
+      }],
+    }, calls),
+    createRegistry({ calls, calendarInputs }),
+    async () => timeZone,
+  ).process({
+    userId: 'user-1',
+    message: 'Check my availability next Monday at 2 PM.',
+  });
+
+  assert.equal(calendarInputs[0]?.timeZone, timeZone);
+  assert.equal(calendarInputs[0]?.startDate, nextMonday);
+  assert.equal(calendarInputs[0]?.endDate, nextMonday);
+  assert.equal(calendarInputs[0]?.period, undefined);
+
+  await createOrchestrator(
+    fixedPlanner({
+      action: 'execute_tool',
+      tool: 'calendar_lookup',
+      tools: [{
+        name: 'calendar_lookup',
+        arguments: { period: 'today' },
+      }],
+    }, calls),
+    createRegistry({ calls, calendarInputs }),
+    async () => timeZone,
+  ).process({
+    userId: 'user-1',
+    message: 'Is my calendar free tomorrow at noon?',
+  });
+  assert.equal(calendarInputs[1]?.period, 'tomorrow');
+  assert.equal(calendarInputs[1]?.startDate, undefined);
+  assert.equal(calendarInputs[1]?.endDate, undefined);
 });
 
 test('recent Calendar requests use explicit date bounds rather than unsupported periods', async () => {
@@ -1382,7 +1484,7 @@ test('partial results from both sources reach synthesis with both partial status
   ]);
 });
 
-test('rejects an unregistered tool while executing an independent registered Calendar tool', async () => {
+test('replaces an unregistered tool with registered lookups for explicitly named sources', async () => {
   const calls: string[] = [];
   let receivedResults: ToolCall[] | undefined;
   const provider: AiProvider = {
@@ -1411,11 +1513,13 @@ test('rejects an unregistered tool while executing an independent registered Cal
     createRegistry({ calls }),
   ).process({ userId: 'user-1', message: 'Check my calendar and email.' });
 
-  assert.deepEqual(calls, ['calendar']);
+  assert.ok(calls.includes('calendar'));
+  assert.ok(calls.includes('gmail'));
+  assert.equal(calls.includes('unregistered_tool'), false);
   assert.equal(receivedResults?.find(({ tool }) => tool === 'calendar_lookup')?.success, true);
-  assert.equal(receivedResults?.find(({ tool }) => tool === 'unregistered_tool')?.success, false);
-  assert.match(JSON.stringify(receivedResults), /UNKNOWN_TOOL/);
-  assert.equal(result.response, 'Unexpected synthesis.');
+  assert.equal(receivedResults?.find(({ tool }) => tool === 'gmail_search')?.success, true);
+  assert.equal(receivedResults?.some(({ tool }) => tool === 'unregistered_tool'), false);
+  assert.match(result.response, /relevant email.*calendar event/i);
 });
 
 test('direct greeting is planned without tool execution', async () => {
@@ -1503,7 +1607,7 @@ test('an explicit planner clarification is preserved for a lookup request', asyn
   assert.equal(synthesisCalled, false);
 });
 
-test('falls back to Gmail for email phrases and asks when both sources are named', async () => {
+test('falls back to Gmail and checks both sources when both are explicitly requested', async () => {
   const emailCalls: string[] = [];
   const emailProvider: AiProvider = {
     async planRequest() {
@@ -1528,8 +1632,70 @@ test('falls back to Gmail for email phrases and asks when both sources are named
     userId: 'user-1',
     message: 'Check my calendar and email.',
   });
-  assert.deepEqual(bothCalls, []);
-  assert.match(bothResult.response, /calendar or.*email/i);
+  assert.ok(bothCalls.includes('calendar'));
+  assert.ok(bothCalls.includes('gmail'));
+  assert.match(bothResult.response, /relevant email.*calendar event/i);
+});
+
+test('recovers from an invalid planner schema using calendar availability intent', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const provider: AiProvider = {
+    async planRequest() {
+      throw new PlanningSchemaError('Planning decision validation failed: action: required.');
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return { provider: 'planner-test', model: 'synthesis-test', content: 'Calendar lookup completed.' };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, calendarInputs }),
+  ).process({
+    userId: 'user-1',
+    message: 'hello is wilfred available in the noon',
+  });
+
+  assert.ok(calls.includes('calendar'));
+  assert.ok(calls.includes('synthesis'));
+  assert.equal(calls.includes('gmail'), false);
+  assert.equal(calendarInputs.length, 1);
+  assert.match(String(calendarInputs[0]?.message), /wilfred available/i);
+  assert.match(result.response, /Calendar lookup completed/);
+});
+
+test('replaces an available but intent-mismatched tool with the calendar tool', async () => {
+  const calls: string[] = [];
+  const selected: string[] = [];
+  const provider = fixedPlanner({
+    action: 'execute_tool',
+    tool: 'gmail_search',
+    parameters: { query: 'available tomorrow' },
+    tools: [{
+      name: 'gmail_search',
+      arguments: { query: 'available tomorrow' },
+      priority: 1,
+    }],
+  }, calls);
+  const planRequest = provider.planRequest.bind(provider);
+  provider.planRequest = async (input) => {
+    const planned = await planRequest(input);
+    selected.push(...(planned.decision.tools ?? []).map(({ name }) => name));
+    return planned;
+  };
+
+  await createOrchestrator(
+    provider,
+    createRegistry({ calls }),
+  ).process({
+    userId: 'user-1',
+    message: 'Is Wilfred free tomorrow?',
+  });
+
+  assert.deepEqual(selected, ['gmail_search']);
+  assert.ok(calls.includes('calendar'));
+  assert.equal(calls.includes('gmail'), false);
 });
 
 test('defaults an otherwise unspecified lookup to Calendar after invalid planning', async () => {

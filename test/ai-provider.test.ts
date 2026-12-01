@@ -7,6 +7,8 @@ import { createAiProvider } from '../src/modules/ai/provider.factory.js';
 import {
   AI_SYSTEM_PROMPT,
   AiProviderError,
+  PlanningJsonError,
+  PlanningSchemaError,
   type AiProviderSettings,
   createPlanningPrompt,
   parsePlanningJson,
@@ -31,6 +33,7 @@ test('uses Vico identity, tool-result evidence, and model-led tool selection ins
   assert.match(AI_SYSTEM_PROMPT, /You are Vico/);
   assert.match(AI_SYSTEM_PROMPT, /A successful empty result means no matching records were found/);
   assert.match(AI_SYSTEM_PROMPT, /Never bypass backend security or approval controls/);
+  assert.match(AI_SYSTEM_PROMPT, /does not establish another person's availability/);
 
   const prompt = createPlanningPrompt({
     userId: 'user-1',
@@ -84,6 +87,42 @@ test('normalizes a one-tool multiple-tool plan to a single-tool decision', () =>
   assert.equal(decision.tools?.length, 1);
   assert.equal(decision.tools?.[0]?.name, 'calendar_lookup');
   assert.equal(decision.tools?.[0]?.arguments.timeZone, 'UTC');
+});
+
+test('validates missing optional fields and reports malformed planning fields', () => {
+  assert.deepEqual(parsePlanningJson('{"action":"respond_directly"}'), {
+    action: 'respond_directly',
+  });
+
+  assert.throws(
+    () => parsePlanningJson('{"action":"execute_tool","tools":[{"name":"calendar_lookup","arguments":null}]}'),
+    (error: unknown) =>
+      error instanceof PlanningSchemaError &&
+      error.issues.some((issue) =>
+        issue.path.join('.') === 'tools.0.arguments'),
+  );
+  assert.throws(
+    () => parsePlanningJson('{"tools":[]}'),
+    (error: unknown) =>
+      error instanceof PlanningSchemaError &&
+      error.issues.some((issue) => issue.path.join('.') === 'action'),
+  );
+  assert.throws(
+    () => parsePlanningJson('{"action":"execute_multiple_tools","tools":[{"name":"calendar_lookup","arguments":{}}]}'),
+    (error: unknown) =>
+      error instanceof PlanningSchemaError &&
+      error.issues.some((issue) => issue.path.join('.') === 'tools'),
+  );
+  assert.throws(
+    () => parsePlanningJson('{"action":"respond_directly","unexpected":true}'),
+    (error: unknown) =>
+      error instanceof PlanningSchemaError &&
+      error.issues.some((issue) => issue.code === 'unrecognized_keys'),
+  );
+  assert.throws(
+    () => parsePlanningJson('{"action":'),
+    PlanningJsonError,
+  );
 });
 
 test('traces Ollama queue wait separately from server planning timings', async (t) => {
