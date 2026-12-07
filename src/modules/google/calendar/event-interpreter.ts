@@ -9,6 +9,7 @@ export type InterpretedCalendarEvent = {
   end?: string;
   location?: string;
   status?: string;
+  transparency?: string;
   organizer?: string;
   attendeeCount?: number;
   myResponseStatus?: string;

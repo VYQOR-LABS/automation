@@ -1,5 +1,5 @@
 {
-  "name": "automation",
+  "name": "vicoai",
   "version": "1.0.0",
   "description": "",
   "main": "dist/index.js",
@@ -9,6 +9,7 @@
     "build:dashboard": "tsc -p tsconfig.dashboard.json",
     "start": "node dist/src/index.js",
     "workers": "tsx src/workers/index.ts",
+    "assistant:evaluate": "DOTENV_CONFIG_QUIET=true tsx scripts/assistant-evaluation.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio",
@@ -37,6 +38,7 @@
     "fastify": "^5.12.8",
     "fastify-raw-body": "^6.0.3",
     "googleapis": "^190.0.0",
+    "groq-sdk": "^1.6.0",
     "ioredis": "^6.0.0",
     "openai": "^7.57.0",
     "pino": "^10.4.0",

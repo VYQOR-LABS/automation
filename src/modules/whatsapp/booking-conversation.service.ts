@@ -5,6 +5,7 @@ import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { getCalendarLookupTimeRange } from '../google/calendar/time-range.js';
 import { extractDurationMinutes } from '../ai/booking-fields.js';
+import type { ComposeReplySummary } from './compose-reply.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_HISTORY = 12;
@@ -13,6 +14,7 @@ export type BookingStage =
   | 'IDLE'
   | 'COLLECTING_INFORMATION'
   | 'CHECKING_AVAILABILITY'
+  | 'AWAITING_BOOKING_CONSENT'
   | 'AWAITING_TIME_SELECTION'
   | 'AWAITING_REQUIRED_DETAILS'
   | 'AWAITING_CONFIRMATION'
@@ -61,6 +63,7 @@ export const bookingConversationStateSchema = z.object({
     'IDLE',
     'COLLECTING_INFORMATION',
     'CHECKING_AVAILABILITY',
+    'AWAITING_BOOKING_CONSENT',
     'AWAITING_TIME_SELECTION',
     'AWAITING_REQUIRED_DETAILS',
     'AWAITING_CONFIRMATION',
@@ -159,6 +162,10 @@ type BookingConversationOptions = {
       payload: Record<string, unknown>;
     }): Promise<{ approved: boolean; message?: string }>;
   };
+  composeReply?: (input: {
+    customerMessage: string;
+    summary: ComposeReplySummary;
+  }) => Promise<string>;
   resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
   now?: () => Date;
   expirationMs?: number;
@@ -304,6 +311,13 @@ function extractTimeWindow(message: string) {
     return { start: window.start, end: window.end, preference: dayPart };
   }
 
+  if (/\b(?:at\s+)?(?:noon|midday)\b/.test(lower)) {
+    return { start: '12:00', end: '12:30' };
+  }
+  if (/\b(?:at\s+)?midnight\b/.test(lower)) {
+    return { start: '00:00', end: '00:30' };
+  }
+
   const range = /\b(?:between|from)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\s+(?:and|to)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
   if (range) {
     const start = parseClock(`${range[1]}${range[2] ? `:${range[2]}` : ''}`, range[3]!);
@@ -333,6 +347,18 @@ function isBookingIntent(message: string) {
     .test(message);
 }
 
+function isSpecificAvailabilityQuestion(message: string) {
+  return /\b(?:free|available|open)\b/i.test(message) &&
+    (/\?/.test(message) || /^(?:is|are|am|can|could|would|do you know|any)\b/i.test(message.trim()));
+}
+
+function authorizesBookingIfAvailable(message: string) {
+  return (
+    /\bif\b.{0,60}\b(?:free|available|open)\b.{0,60}\b(?:book|schedule|arrange|set up)\b/i.test(message) ||
+    /\b(?:book|schedule|arrange|set up)\b.{0,60}\bif\b.{0,60}\b(?:free|available|open)\b/i.test(message)
+  );
+}
+
 function isConfirmation(message: string) {
   return /^(?:yes(?:,?\s+please)?|yeah|yep|correct|confirm|confirmed|please do|go ahead|that works|sounds good)[.! ]*$/i
     .test(message.trim());
@@ -357,6 +383,29 @@ function formatSlot(slot: BookingSlot, timeZone: string) {
     hour: 'numeric',
     minute: '2-digit',
   }).format(new Date(slot.start));
+}
+
+function formatSlotForReply(
+  date: string,
+  time: string | undefined,
+  timeZone: string,
+  now: Date,
+) {
+  const today = localDate(now, timeZone);
+  const difference = (Date.parse(`${date}T00:00:00.000Z`) -
+    Date.parse(`${today}T00:00:00.000Z`)) / DAY_MS;
+  const day = difference === 0
+    ? 'today'
+    : difference === 1
+      ? 'tomorrow'
+      : new Intl.DateTimeFormat('en', {
+          weekday: 'long',
+          timeZone: 'UTC',
+        }).format(new Date(`${date}T00:00:00.000Z`));
+  if (!time) return day;
+  const [hour, minute] = time.split(':').map(Number);
+  const timeLabel = `${hour! % 12 || 12}${minute ? `:${String(minute).padStart(2, '0')}` : ''}${hour! < 12 ? 'am' : 'pm'}`;
+  return `${day} at ${timeLabel}`;
 }
 
 function isSlotAvailable(slotStart: number, slotEnd: number, events: CalendarEvent[], timeZone: string) {
@@ -505,9 +554,19 @@ export class BookingConversationService {
           return this.checkAvailability(state, now);
         }
 
+        let availabilityOnlyInquiry = false;
         if (!state || state.stage === 'IDLE' || state.stage === 'EXPIRED' || state.stage === 'FAILED') {
           if (!isBookingIntent(text)) {
-            return { state, result: { handled: false } };
+            const date = isSpecificAvailabilityQuestion(text)
+              ? extractDate(text, timeZone, receivedAt)
+              : undefined;
+            const timeWindow = isSpecificAvailabilityQuestion(text)
+              ? extractTimeWindow(text)
+              : undefined;
+            if (!date || !timeWindow || timeWindow.preference) {
+              return { state, result: { handled: false } };
+            }
+            availabilityOnlyInquiry = true;
           }
           state = {
             intent: 'calendar_scheduling',
@@ -516,7 +575,9 @@ export class BookingConversationService {
               id: randomUUID(),
               attendee: 'owner',
               timezone: timeZone,
-              status: 'collecting_information',
+              status: availabilityOnlyInquiry
+                ? 'checking_availability'
+                : 'collecting_information',
             },
             offeredSlots: [],
             missingFields: [],
@@ -542,11 +603,18 @@ export class BookingConversationService {
               lastUpdated: now.toISOString(),
             };
           } else if (isConfirmation(text) || extractTimeWindow(text) || extractDuration(text)) {
+            const response = await this.composeBookingResponse(text, {
+              intent: 'calendar_scheduling',
+              requestedTime: null,
+              isFree: null,
+              alternatives: [],
+              bookingStatus: 'already_booked',
+            }, 'That session is already booked. If you need another one, tell me the day and time you have in mind.');
             return {
               state,
               result: {
                 handled: true,
-                response: 'That session is already booked. If you need another one, tell me the day and time you have in mind.',
+                response,
               },
             };
           } else {
@@ -579,7 +647,9 @@ export class BookingConversationService {
         }
 
         if (isRejection(text)) {
-          const response = 'No problem — I won’t book that session.';
+          const response = state.stage === 'AWAITING_BOOKING_CONSENT'
+            ? 'No problem. Let us know if you would like to schedule a session later.'
+            : 'No problem — I won’t book that session.';
           return {
             state: {
               ...state,
@@ -594,10 +664,43 @@ export class BookingConversationService {
           };
         }
 
+        if (state.stage === 'AWAITING_BOOKING_CONSENT') {
+          if (!isConfirmation(text)) {
+            return { state, result: { handled: false, pending: true } };
+          }
+          if (!state.booking.selectedSlot) {
+            const response = state.offeredSlots.length
+              ? `Sure. Would one of these times work: ${state.offeredSlots.slice(0, 2).map((slot) => formatSlot(slot, timeZone)).join(' or ')}?`
+              : 'Sure. What day and time would you like me to check?';
+            return this.saveResponse(
+              state,
+              response,
+              state.offeredSlots.length ? ['time_selection'] : ['date', 'time_window'],
+              state.offeredSlots.length ? 'AWAITING_TIME_SELECTION' : 'COLLECTING_INFORMATION',
+              now,
+            );
+          }
+          state.booking.topic ??= 'Meeting';
+          state.booking.status = 'booking_consent_given';
+          state.stage = 'COLLECTING_INFORMATION';
+          state.missingFields = getMissingFields(state);
+          const response = state.missingFields.length
+            ? questionForMissing(state.missingFields[0]!)
+            : `Great. To confirm, should I book a ${state.booking.durationMinutes}-minute meeting for ${formatSlot(state.booking.selectedSlot, timeZone)}?`;
+          return this.saveResponse(
+            state,
+            response,
+            state.missingFields,
+            state.missingFields.length ? 'COLLECTING_INFORMATION' : 'AWAITING_CONFIRMATION',
+            now,
+          );
+        }
+
         const date = extractDate(text, timeZone, receivedAt);
         const extractedTimeWindow = extractTimeWindow(text);
         const duration = extractDuration(text);
         const explicitTopic = extractTopic(text);
+        const conditionalBookingRequested = authorizesBookingIfAvailable(text);
         const selectedOfferedSlots =
           state.stage === 'AWAITING_TIME_SELECTION' &&
           extractedTimeWindow &&
@@ -626,6 +729,9 @@ export class BookingConversationService {
           timingChanged = true;
         }
         if (explicitTopic) state.booking.topic = explicitTopic;
+        if (conditionalBookingRequested && !state.booking.topic) {
+          state.booking.topic = 'Session';
+        }
         if (timingChanged) {
           state.booking.selectedSlot = undefined;
           state.offeredSlots = [];
@@ -664,7 +770,22 @@ export class BookingConversationService {
           return { state, result: { handled: false, pending: true } };
         }
 
+        if (availabilityOnlyInquiry) {
+          return this.checkAvailability(
+            state,
+            now,
+            input.ownerUserId,
+            false,
+            config.businessHours.defaultMeetingMinutes,
+            true,
+          );
+        }
+
         if (state.booking.selectedSlot) {
+          if (!state.booking.durationMinutes) {
+            const response = questionForMissing('duration_minutes');
+            return this.saveResponse(state, response, ['duration_minutes'], 'COLLECTING_INFORMATION', now);
+          }
           if (!state.booking.topic) {
             const response = 'What would you like us to discuss during the session?';
             return this.saveResponse(state, response, ['topic'], 'AWAITING_REQUIRED_DETAILS', now);
@@ -704,7 +825,15 @@ export class BookingConversationService {
           state.stage === 'COLLECTING_INFORMATION' ||
           state.stage === 'CHECKING_AVAILABILITY'
         ) {
-          return this.checkAvailability(state, now);
+          return this.checkAvailability(
+            state,
+            now,
+            input.ownerUserId,
+            conditionalBookingRequested && Boolean(timeWindow && !timeWindow.preference),
+            undefined,
+            false,
+            state.booking.status === 'booking_consent_given',
+          );
         }
 
         if (state.stage === 'AWAITING_TIME_SELECTION') {
@@ -722,13 +851,22 @@ export class BookingConversationService {
     );
   }
 
-  private async checkAvailability(state: BookingConversationState, now: Date) {
+  private async checkAvailability(
+    state: BookingConversationState,
+    now: Date,
+    ownerUserId?: string,
+    bookExactRequestedTimeIfAvailable = false,
+    durationOverride?: number,
+    availabilityOnly = false,
+    confirmExactRequestedTime = false,
+  ) {
     state.stage = 'CHECKING_AVAILABILITY';
     state.booking.status = 'checking_availability';
     state.booking.selectedSlot = undefined;
     state.missingFields = [];
     try {
-      const { date, timeWindow, durationMinutes, timezone } = state.booking;
+      const { date, timeWindow, timezone } = state.booking;
+      const durationMinutes = state.booking.durationMinutes ?? durationOverride;
       if (!date || !timeWindow || !durationMinutes) {
         throw new Error('Booking availability requires a date, time window, and duration.');
       }
@@ -747,10 +885,45 @@ export class BookingConversationService {
         timeWindow.preference ? undefined : timeWindow.start,
       );
       state.offeredSlots = slots;
+      if (availabilityOnly) {
+        const exactRequestedSlot = slots.find((slot) => slot.time === timeWindow.start);
+        state.booking.selectedSlot = exactRequestedSlot;
+        state.booking.status = 'awaiting_booking_consent';
+        const requestedTime = formatSlotForReply(date, timeWindow.start, timezone, now);
+        const response = exactRequestedSlot
+          ? `We are available ${requestedTime}; we don't have any scheduled activity then. Would you like to schedule a meeting?`
+          : slots.length
+            ? `Sorry, we are not available ${requestedTime}, but we have other times available. Would you like to schedule one of them?`
+            : `Sorry, we are not available ${requestedTime}. Would you like us to check another time?`;
+        return this.saveResponse(
+          state,
+          response,
+          ['booking_consent'],
+          'AWAITING_BOOKING_CONSENT',
+          now,
+        );
+      }
       if (slots.length === 0) {
         const when = timeWindow.preference ?? `between ${timeWindow.start} and ${timeWindow.end}`;
         const response = `I couldn't find a conflict-free ${durationMinutes}-minute slot on ${date} ${when} in my connected primary calendar. Would another time or day work?`;
         return this.saveResponse(state, response, ['time_window'], 'AWAITING_TIME_SELECTION', now);
+      }
+      const exactRequestedSlot = bookExactRequestedTimeIfAvailable
+        ? slots.find((slot) => slot.time === timeWindow.start)
+        : undefined;
+      if (exactRequestedSlot && ownerUserId) {
+        state.booking.selectedSlot = exactRequestedSlot;
+        return this.createBooking(state, ownerUserId, now);
+      }
+      const selectedExactSlot = confirmExactRequestedTime &&
+          !timeWindow.preference
+        ? slots.find((slot) => slot.time === timeWindow.start)
+        : undefined;
+      if (selectedExactSlot) {
+        state.booking.selectedSlot = selectedExactSlot;
+        state.booking.topic ??= 'Meeting';
+        const response = `To confirm, should I book a ${durationMinutes}-minute meeting for ${formatSlot(selectedExactSlot, timezone)}?`;
+        return this.saveResponse(state, response, [], 'AWAITING_CONFIRMATION', now);
       }
       const response = this.offerSlots(state);
       return this.saveResponse(state, response, ['time_selection'], 'AWAITING_TIME_SELECTION', now);
@@ -772,23 +945,98 @@ export class BookingConversationService {
     return `I checked my connected primary calendar and found no conflicts at ${slots.join(', or ')}. Which time works best for you?`;
   }
 
-  private saveResponse(
+  private async composeBookingResponse(
+    customerMessage: string,
+    summary: ComposeReplySummary,
+    draftResponse: string,
+  ) {
+    return this.options.composeReply
+      ? this.options.composeReply({ customerMessage, summary })
+      : draftResponse;
+  }
+
+  private createReplySummary(state: BookingConversationState, now: Date): ComposeReplySummary {
+    const { booking, offeredSlots } = state;
+    const exactRequestedSlot = booking.date && booking.timeWindow &&
+      !booking.timeWindow.preference
+      ? offeredSlots.find((slot) =>
+          slot.date === booking.date && slot.time === booking.timeWindow!.start)
+      : undefined;
+    return {
+      intent: 'calendar_scheduling',
+      requestedTime: booking.selectedSlot
+        ? formatSlotForReply(
+            booking.selectedSlot.date,
+            booking.selectedSlot.time,
+            booking.timezone,
+            now,
+          )
+        : booking.date && booking.timeWindow
+          ? formatSlotForReply(
+              booking.date,
+              booking.timeWindow.start,
+              booking.timezone,
+              now,
+            )
+          : booking.date
+            ? formatSlotForReply(booking.date, undefined, booking.timezone, now)
+            : null,
+      isFree: booking.selectedSlot
+        ? true
+        : state.stage === 'AWAITING_BOOKING_CONSENT'
+          ? Boolean(exactRequestedSlot)
+          : state.stage === 'AWAITING_TIME_SELECTION' &&
+            booking.date &&
+            booking.timeWindow &&
+            !booking.timeWindow.preference
+          ? Boolean(exactRequestedSlot)
+          : null,
+      alternatives: offeredSlots
+        .filter((slot) =>
+          state.stage === 'AWAITING_TIME_SELECTION' || slot !== exactRequestedSlot)
+        .slice(0, 2)
+        .map((slot) => formatSlotForReply(
+          slot.date,
+          slot.time,
+          booking.timezone,
+          now,
+        )),
+      bookingStatus: booking.status,
+      ...(booking.durationMinutes ? { durationMinutes: booking.durationMinutes } : {}),
+      awaitingFields: state.awaitingFields,
+    };
+  }
+
+  private async saveResponse(
     state: BookingConversationState,
-    response: string,
+    draftResponse: string,
     awaitingFields: string[],
     stage: BookingStage,
     now: Date,
   ) {
-    const updated: BookingConversationState = {
+    const customerMessage = [...state.history].reverse()
+      .find(({ role }) => role === 'customer')?.content ?? '';
+    const nextState: BookingConversationState = {
       ...state,
       stage,
       booking: {
         ...state.booking,
-        status: stage.toLowerCase(),
+        status: state.booking.status === 'booking_consent_given' &&
+            stage === 'COLLECTING_INFORMATION'
+          ? state.booking.status
+          : stage.toLowerCase(),
       },
       awaitingFields,
-      lastQuestion: response,
       lastUpdated: now.toISOString(),
+    };
+    const response = await this.composeBookingResponse(
+      customerMessage,
+      this.createReplySummary(nextState, now),
+      draftResponse,
+    );
+    const updated: BookingConversationState = {
+      ...nextState,
+      lastQuestion: response,
       history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }]
         .slice(-MAX_HISTORY),
     };
@@ -916,7 +1164,7 @@ export class BookingConversationService {
     });
   }
 
-  private markBooked(
+  private async markBooked(
     state: BookingConversationState,
     event: calendar_v3.Schema$Event,
     eventId: string,
@@ -925,8 +1173,11 @@ export class BookingConversationService {
     const slot = state.booking.selectedSlot!;
     const topic = state.booking.topic!;
     const duration = state.booking.durationMinutes!;
-    const response = `Done — I’ve booked your ${duration}-minute session about ${topic} for ${formatSlot(slot, state.booking.timezone)}.`;
-    const updated: BookingConversationState = {
+    const formattedSlot = formatSlot(slot, state.booking.timezone);
+    const draftResponse = topic === 'Meeting'
+      ? `Your ${duration}-minute meeting is booked for ${formattedSlot}. Our team will reach out soon to confirm the final details.`
+      : `I’ve booked your ${duration}-minute session about ${topic} for ${formattedSlot}. Our team will reach out soon to confirm the final details.`;
+    const nextState: BookingConversationState = {
       ...state,
       stage: 'BOOKED',
       booking: { ...state.booking, status: 'booked', eventId: event.id ?? eventId },
@@ -934,6 +1185,17 @@ export class BookingConversationService {
       missingFields: [],
       lastQuestion: undefined,
       lastUpdated: now.toISOString(),
+    };
+    const customerMessage = [...state.history].reverse()
+      .find(({ role }) => role === 'customer')?.content ?? '';
+    const response = await this.composeBookingResponse(
+      customerMessage,
+      this.createReplySummary(nextState, now),
+      draftResponse,
+    );
+    const updated: BookingConversationState = {
+      ...nextState,
+      lastQuestion: response,
       history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }]
         .slice(-MAX_HISTORY),
     };

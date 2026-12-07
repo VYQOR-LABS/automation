@@ -1,3 +1,5 @@
+import { getExecutionDiagnostics } from './execution-diagnostics.js';
+
 type TraceEvent = {
   sequence: number;
   stage: string;
@@ -35,92 +37,8 @@ type DashboardConfig = {
   integrations: Array<{ name: string; configured: boolean; detail: string }>;
 };
 
-type ExecutionDiagnostics = {
-  configuredProvider?: string;
-  configuredModel?: string;
-  selectedModel?: string;
-  invokedModel?: string;
-  lastSuccessfulStage?: string;
-  failureStage?: string;
-  errorCode?: string;
-  errorMessage?: string;
-};
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getExecutionDiagnostics(execution: Execution): ExecutionDiagnostics {
-  const events = execution.events ?? [];
-  let diagnostics: ExecutionDiagnostics = {};
-  let lastSuccessfulStage: string | undefined;
-  let failureEvent: TraceEvent | undefined;
-  for (const event of events) {
-    const output = isRecord(event.output) ? event.output : {};
-    const metadata = isRecord(event.metadata) ? event.metadata : {};
-    const input = isRecord(event.input) ? event.input : {};
-    if (event.status === 'completed') lastSuccessfulStage = event.stage;
-    if (execution.status === 'failed' && event.status === 'failed' && event.stage !== 'request') {
-      failureEvent = event;
-    }
-    if (event.stage === 'provider_resolution') {
-      diagnostics = {
-        ...diagnostics,
-        ...(typeof output.configuredProvider === 'string'
-          ? { configuredProvider: output.configuredProvider }
-          : {}),
-        ...(typeof output.configuredModel === 'string'
-          ? { configuredModel: output.configuredModel }
-          : {}),
-      };
-    }
-    if (event.stage === 'request_planning' && event.status === 'completed') {
-      diagnostics.selectedModel = typeof output.selectedModel === 'string'
-        ? output.selectedModel
-        : typeof output.model === 'string'
-          ? output.model
-          : undefined;
-    }
-    if (event.stage === 'model_input') {
-      const requestModel = typeof input.model === 'string' ? input.model : undefined;
-      diagnostics.invokedModel = typeof metadata.model === 'string'
-        ? metadata.model
-        : requestModel;
-      if (!diagnostics.configuredProvider && typeof metadata.provider === 'string') {
-        diagnostics.configuredProvider = metadata.provider;
-      }
-    }
-  }
-  if (execution.status === 'failed' && !failureEvent) {
-    failureEvent = events.find((event) => event.stage === 'request' && event.status === 'failed');
-  }
-  if (failureEvent) {
-    const output = isRecord(failureEvent.output) ? failureEvent.output : {};
-    const requestFailure = events.find((event) => event.stage === 'request' && event.status === 'failed');
-    const requestOutput = isRecord(requestFailure?.output) ? requestFailure.output : {};
-    diagnostics = {
-      ...diagnostics,
-      failureStage: typeof requestOutput.failureStage === 'string'
-        ? requestOutput.failureStage
-        : failureEvent.stage,
-      errorCode: typeof output.code === 'string'
-        ? output.code
-        : typeof requestOutput.code === 'string'
-          ? requestOutput.code
-          : 'Not recorded in this trace',
-      errorMessage: typeof output.message === 'string'
-        ? output.message
-        : typeof requestOutput.message === 'string'
-          ? requestOutput.message
-          : failureEvent.error === 'AiProviderError'
-            ? 'The AI provider could not complete the request; this trace does not contain its specific error code.'
-            : failureEvent.error ?? 'The failure did not include an error message.',
-    };
-  }
-  return {
-    ...diagnostics,
-    lastSuccessfulStage,
-  };
 }
 
 const byId = <T extends HTMLElement>(id: string) => {
@@ -184,8 +102,10 @@ function showConnected(config: DashboardConfig) {
   login.classList.add('hidden');
   app.classList.remove('hidden');
   byId<HTMLSpanElement>('environment-label').textContent = `Environment ${config.environment}`;
-  byId<HTMLSpanElement>('api-status').textContent = `${config.provider} · ${config.model}`;
-  byId<HTMLSpanElement>('api-dot').classList.add('good');
+  const providerStatus = byId<HTMLSpanElement>('api-status');
+  providerStatus.textContent = `${config.provider} · ${config.model}`;
+  providerStatus.title = `Configured AI provider: ${config.provider}; model: ${config.model}`;
+  providerStatus.setAttribute('aria-label', providerStatus.title);
   renderView(activeView);
 }
 
@@ -257,6 +177,20 @@ function renderPlayground() {
   methodRow.append(methodLabel, endpointLabel);
   requestPanel.append(methodRow);
 
+  const conversationRow = element('div', undefined, 'row');
+  const conversationKeyLabel = element('label', 'Conversation key');
+  const conversationKey = element('input');
+  conversationKey.value = localStorage.getItem('vico-dashboard-conversation-key') ?? 'test-001';
+  conversationKey.setAttribute('aria-label', 'Conversation key');
+  conversationKeyLabel.append(conversationKey);
+  const clearConversation = element('button', 'Clear conversation', 'button fixed');
+  clearConversation.type = 'button';
+  conversationRow.append(conversationKeyLabel, clearConversation);
+  requestPanel.append(conversationRow);
+  conversationKey.addEventListener('input', () => {
+    localStorage.setItem('vico-dashboard-conversation-key', conversationKey.value);
+  });
+
   const headersLabel = element('label', 'Request headers (JSON)');
   const headersEditor = element('textarea');
   headersEditor.value = '{\n  "content-type": "application/json"\n}';
@@ -266,7 +200,7 @@ function renderPlayground() {
 
   const bodyLabel = element('label', 'JSON request body');
   const bodyEditor = element('textarea');
-  bodyEditor.value = '{\n  "message": "Find recent emails related to Austine Jefwa."\n}';
+  bodyEditor.value = '{\n  "message": "Is Wilfred free tomorrow at noon?"\n}';
   bodyEditor.className = 'message-editor';
   bodyLabel.append(bodyEditor);
   requestPanel.append(bodyLabel);
@@ -313,6 +247,32 @@ function renderPlayground() {
   };
   renderHistory();
 
+  clearConversation.addEventListener('click', async () => {
+    const key = conversationKey.value.trim();
+    if (!key) {
+      setStatus('playground-status', 'Enter a conversation key first.', true);
+      return;
+    }
+    clearConversation.disabled = true;
+    try {
+      const cleared = await api<{ cleared: boolean }>(
+        `/api/dashboard/conversations/${encodeURIComponent(key)}`,
+        { method: 'DELETE' },
+      );
+      setStatus('playground-status', cleared.cleared
+        ? `Conversation "${key}" cleared.`
+        : 'Conversation could not be cleared.');
+    } catch (error) {
+      setStatus(
+        'playground-status',
+        error instanceof Error ? error.message : 'Could not clear the conversation.',
+        true,
+      );
+    } finally {
+      clearConversation.disabled = false;
+    }
+  });
+
   send.addEventListener('click', async () => {
     send.disabled = true;
     setStatus('playground-status', 'Sending request…');
@@ -329,7 +289,14 @@ function renderPlayground() {
       }
       const headers = new Headers(parsedHeaders as Record<string, string>);
       if (target.pathname.startsWith('/api/dashboard/')) headers.set('Authorization', `Bearer ${token}`);
-      const body = bodyEditor.value.trim();
+      let body = bodyEditor.value.trim();
+      if (target.pathname === '/api/dashboard/run') {
+        const key = conversationKey.value.trim();
+        if (!key) throw new Error('Enter a conversation key.');
+        const payload = JSON.parse(body) as unknown;
+        if (!isRecord(payload)) throw new Error('The run request body must be a JSON object.');
+        body = JSON.stringify({ ...payload, conversationKey: key });
+      }
       const init: RequestInit = {
         method: method.value,
         headers,
@@ -444,22 +411,47 @@ async function followExecution(executionId: string) {
     document.getElementById('live-timeline')?.replaceChildren();
     currentExecution = await api<Execution>(`/api/dashboard/executions/${executionId}`);
     const diagnostics = getExecutionDiagnostics(currentExecution);
+    if (diagnostics.configuredProvider || diagnostics.configuredModel) {
+      const provider = diagnostics.configuredProvider ?? dashboardConfig?.provider ?? 'AI provider';
+      const model = diagnostics.configuredModel ?? dashboardConfig?.model ?? 'model unavailable';
+      const providerStatus = byId<HTMLSpanElement>('api-status');
+      providerStatus.textContent = `${provider} · ${model}`;
+      providerStatus.title = `Configured AI provider: ${provider}; model: ${model}`;
+      providerStatus.setAttribute('aria-label', providerStatus.title);
+    }
     const result = currentExecution.finalResponse ??
       (diagnostics.errorMessage
         ? `Execution failed${diagnostics.failureStage ? ` during ${diagnostics.failureStage}` : ''}${diagnostics.errorCode ? ` (${diagnostics.errorCode})` : ''}: ${diagnostics.errorMessage}`
         : 'Execution finished without a final response.');
     byId<HTMLPreElement>('response-viewer').textContent = result;
-    byId<HTMLDivElement>('response-meta').textContent = [
-      currentExecution.status,
-      `Provider: ${diagnostics.configuredProvider ?? 'not recorded'}`,
-      `Configured model: ${diagnostics.configuredModel ?? 'not recorded'}`,
-      `Selected model: ${diagnostics.selectedModel ?? 'none recorded'}`,
-      `Invoked model: ${diagnostics.invokedModel ?? 'none recorded'}`,
-      currentExecution.durationMs !== null && currentExecution.durationMs !== undefined
+    const responseMeta = byId<HTMLDivElement>('response-meta');
+    responseMeta.replaceChildren();
+    responseMeta.classList.add('diagnostic-meta');
+    const finalResponseEvent = currentExecution.events.find((event) =>
+      event.stage === 'final_response' && isRecord(event.output));
+    if (
+      finalResponseEvent &&
+      isRecord(finalResponseEvent.output) &&
+      finalResponseEvent.output.sentByAi === true
+    ) {
+      responseMeta.append(element('span', 'AI replied', 'badge completed'));
+    }
+    const diagnosticValues = [
+      ['Status', currentExecution.status],
+      ['Provider', diagnostics.configuredProvider ?? 'Not recorded'],
+      ['Configured model', diagnostics.configuredModel ?? 'Not recorded'],
+      ['Selected model', diagnostics.selectedModel ?? 'No successful plan'],
+      ['Invoked model', diagnostics.invokedModel ?? 'No model input recorded'],
+      ['Duration', currentExecution.durationMs !== null && currentExecution.durationMs !== undefined
         ? `${currentExecution.durationMs} ms`
-        : 'Duration unavailable',
-      executionId,
-    ].filter(Boolean).join(' · ');
+        : 'Unavailable'],
+      ['Execution ID', executionId],
+    ];
+    for (const [label, value] of diagnosticValues) {
+      const item = element('div', undefined, 'diagnostic-item');
+      item.append(element('span', label), element('strong', value));
+      responseMeta.append(item);
+    }
     if (status) status.textContent = currentExecution.status === 'failed'
       ? 'Execution failed. See the response and execution diagnostics.'
       : 'Execution complete.';
@@ -739,9 +731,14 @@ async function renderLogs() {
 void fetch('/health')
   .then((response) => {
     if (!response.ok) throw new Error('API unavailable');
-    byId<HTMLSpanElement>('api-status').textContent = 'API online';
-    byId<HTMLSpanElement>('api-dot').classList.add('good');
+    const dot = byId<HTMLSpanElement>('api-dot');
+    dot.classList.remove('offline');
+    dot.classList.add('good');
+    dot.title = 'API online';
   })
   .catch(() => {
-    byId<HTMLSpanElement>('api-status').textContent = 'API unavailable';
+    const dot = byId<HTMLSpanElement>('api-dot');
+    dot.classList.remove('good');
+    dot.classList.add('offline');
+    dot.title = 'API unavailable';
   });

@@ -136,9 +136,19 @@ export function parsePlanningJson(raw: string): AiPlanningDecision {
     : undefined;
   const outerFields = Object.fromEntries(Object.entries(root).filter(([key]) =>
     key !== 'decision' && key !== 'toolOutput'));
-  const value = nestedDecision
+  let value = nestedDecision
     ? { ...outerFields, ...nestedDecision }
     : root;
+  const plannedTools = Array.isArray(value.tools) ? value.tools : [];
+  if (
+    value.action === 'execute_multiple_tools' &&
+    plannedTools.length >= 2 &&
+    typeof value.tool === 'string' &&
+    !value.tool.trim()
+  ) {
+    const { tool: _emptyLegacyTool, ...withoutLegacyTool } = value;
+    value = withoutLegacyTool;
+  }
   const result = planningDecisionSchema.safeParse(value);
   if (!result.success) throw schemaErrorFromIssues(result.error.issues);
 

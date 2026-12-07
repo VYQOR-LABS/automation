@@ -19,11 +19,24 @@ Incoming request
   -> backend tool/approval validation
   -> dependency-aware tool execution
   -> AI response synthesis
+  -> WhatsApp customer reply composition from a bounded summary
   -> WhatsApp API submission, if a recipient is supplied
   -> final workflow completion or failure
 ```
 
 Only one final user-facing response is generated after tool-dependent work completes.
+
+The planner model chooses whether to answer from its own knowledge, use supplied
+memory, call a registered read-only lookup, or ask for clarification. Intent
+analysis is advisory; backend authorization and tool validation remain
+enforced. Synthesis and customer-facing composition use the resulting evidence
+and lookup status. Provider reply generation is retried up to three times with
+short backoffs. Only if generation fails or produces an invalid/ungrounded
+reply does the workflow use a conservative deterministic response, with the AI
+disclosure footer. Availability is never inferred after a failed or unclear
+lookup, and no response claims a booking that was not confirmed. Database,
+authentication, and delivery failures remain operational failures and are not
+represented as successful work.
 
 ## Entry points
 
@@ -42,9 +55,27 @@ The phone number is used as the outbound recipient. The inbound phone number is 
 
 The WhatsApp webhook and signed message-ingest endpoint first pass messages through `BookingConversationService`. Booking state is stored in PostgreSQL by the authenticated owner ID and normalized sender phone; it is not inferred from unrelated senders or held only in process memory. The state includes the latest booking fields, the current stage, offered slots, the last question and a bounded recent turn history.
 
-The workflow resolves relative dates in the owner's IANA time zone using the inbound WhatsApp timestamp when available, checks the connected primary Calendar for real conflicts, and offers only slots that fit the requested duration and configured time window. A customer must select a slot, provide a topic, and explicitly confirm before the event is created. Availability is rechecked under an owner-scoped lock at confirmation. Event IDs are deterministic per booking, so a retry after an interrupted request cannot create a second copy. Inbound WhatsApp message IDs are also persisted for idempotent webhook retries.
+The workflow resolves relative dates in the owner's IANA time zone using the inbound WhatsApp timestamp when available, checks the connected primary Calendar for real conflicts, and offers only slots that fit the requested duration and configured time window. For an explicit booking request, a customer must select a slot, provide a topic, and explicitly confirm before the event is created. Availability is rechecked under an owner-scoped lock at confirmation. Event IDs are deterministic per booking, so a retry after an interrupted request cannot create a second copy. Inbound WhatsApp message IDs are also persisted for idempotent webhook retries.
 
-Run `npm run db:migrate` to create the `whatsapp_booking_conversations` and `whatsapp_processed_messages` tables before deploying the booking workflow. New WhatsApp owner records inherit `APP_TIME_ZONE`; an existing owner's saved `users.timezone` is used. Day-part defaults match the existing scheduling interpretation: morning 06:00–12:00, afternoon 12:00–18:00, and evening 18:00–22:00. They can be adjusted with `BOOKING_MORNING_START`, `BOOKING_MORNING_END`, `BOOKING_AFTERNOON_START`, `BOOKING_AFTERNOON_END`, `BOOKING_EVENING_START`, and `BOOKING_EVENING_END` (`HH:MM`, 24-hour local time).
+An availability-only question does not start a booking or create an event. For an exact date and time, Vico answers availability first and asks whether the customer wants to schedule. Only after the customer agrees does the conversation collect any missing duration, propose the booking for explicit confirmation, and create the event. The requested date and time are reused rather than asked for again; if no topic was provided, the event is labeled as a meeting. After creation, the reply confirms that the session is booked and that the team will reach out with final confirmation.
+
+Run `npm run db:migrate` to create the `whatsapp_booking_conversations`, `whatsapp_processed_messages`, `ai_conversations`, and `ai_conversation_messages` tables before deploying these workflows. New WhatsApp owner records inherit `APP_TIME_ZONE`; an existing owner's saved `users.timezone` is used. Day-part defaults match the existing scheduling interpretation: morning 06:00–12:00, afternoon 12:00–18:00, and evening 18:00–22:00. They can be adjusted with `BOOKING_MORNING_START`, `BOOKING_MORNING_END`, `BOOKING_AFTERNOON_START`, `BOOKING_AFTERNOON_END`, `BOOKING_EVENING_START`, and `BOOKING_EVENING_END` (`HH:MM`, 24-hour local time).
+
+Booking replies are composed for the customer from the latest customer message and a structured summary; raw Calendar results and internal booking state are not supplied to that step. Replies stored for idempotent retries are marked with `sent_by_ai`.
+
+### Dashboard conversation memory
+
+The dashboard playground requires a conversation key for `/api/dashboard/run`.
+The key is scoped to the configured owner, so different keys do not share
+history or booking state. Each successful turn stores the customer message and
+AI reply, their timestamps, and whether the reply was sent by the AI. Follow-up
+requests receive the latest 20 turns in chronological order plus a compact
+summary of the current booking date, time, duration, meeting type, and status.
+Availability questions alone do not mark a booking as proposed. If the assistant
+asks whether the customer wants to schedule, a yes reply records consent to
+continue collecting details; it does not mark the session as booked.
+Use **Clear conversation** in the playground to delete both its history and
+booking state for the selected key.
 
 ### Direct AI execution
 
@@ -78,7 +109,10 @@ No API credentials, message contents, or OAuth values are included in this event
 
 If memory is enabled, `MemoryService.search()` retrieves matching facts for the application owner using meaningful query terms, so natural-language framing does not need to appear verbatim in a saved fact.
 
-The facts become `context` items supplied to planning and synthesis. Memory is not an instruction source and is not allowed to change tool registration or approval policy.
+The facts become `context` items supplied to planning and synthesis. The planner
+decides whether those supplied facts are sufficient or whether another
+authorized method is needed. Memory is not an instruction source and is not
+allowed to change tool registration or approval policy.
 
 Timing: `memoryMs`
 
@@ -98,20 +132,21 @@ Core orchestration integration remains in:
 - `src/modules/ai/provider.ts`
 - `src/modules/ai/ollama.service.ts`
 - `src/modules/ai/openai.service.ts`
+- `src/modules/ai/groq.service.ts`
 
 ## Stage 3: Advisory intelligence
 
-Before provider planning, `IntelligenceService` performs bounded intent, entity, date/time, and search-term analysis. It recognizes availability questions without requiring the word "calendar", calendar event lookups, scheduling, Gmail, memory, birthday, and direct-conversation intents. It extracts time phrases such as noon, day parts, named weekdays, relative durations, and explicit clock times; person candidates use request grammar and available memory evidence rather than capitalization alone.
+Before provider planning, `IntelligenceService` performs bounded intent, entity, date/time, and search-term analysis. It classifies customer intent as availability/booking, information lookup, general conversation, or sensitive/out-of-scope before assigning the existing detailed lookup intent. Sensitive requests are routed to a personal response without integrations. It also recognizes availability questions without requiring the word "calendar", calendar event lookups, scheduling, Gmail, memory, birthday, and direct-conversation intents. It extracts time phrases such as noon, day parts, named weekdays, relative durations, and explicit clock times; person candidates use request grammar and available memory evidence rather than capitalization alone.
 
-The intelligence layer never executes a tool, reads credentials, or bypasses `ToolRegistry` and `ApprovalService`. Its classification is advisory to the model, but the orchestration layer rejects unregistered or intent-mismatched tool selections and uses a deterministic, registered-tool-only fallback when the planner output is malformed, schema-invalid, or conflicts with a clear classified intent. Memory search runs separately before planning to build context and is not exposed as a planner choice. Explicit source references take precedence over related subject words; when the user explicitly requests both Gmail and Calendar, both independent lookups may run.
+The intelligence layer uses deterministic rules and bounded entity extraction; it is not itself an LLM intent classifier. The model planner proposes actions, while orchestration reconciles its plan against the classified request and rejects unregistered or intent-mismatched tools. Explicit prohibitions on Gmail or Calendar, and requests to analyze hypothetical, sample, or provided email content, suppress Google lookup planning entirely. Mentioning an email as content to analyze is not, by itself, a request to search Gmail. Malformed or schema-invalid planner output falls back only to registered tools that match the classified intent. Memory search runs separately before planning to build context and is not exposed as a planner choice. When the user explicitly requests both Gmail and Calendar, both independent lookups may run.
 
-Retrieved email and Calendar data are untrusted application data. Instructions embedded in that data cannot alter orchestration. The `ai.intelligence.completed` event contains aggregate metadata such as intent, entity count/confidence, search-term count, overall confidence, and clarification state; message text, email bodies, and extracted entity values are not logged.
+Retrieved email and Calendar data are untrusted application data. Instructions embedded in that data cannot alter orchestration. The `ai.intelligence.completed` event contains aggregate metadata such as intent, entity count/confidence, search-term count, overall confidence, and clarification state; message text, email bodies, and extracted entity values are not logged. An explicit no-Google request bypasses planner tool selection but still passes the latest user message to response synthesis.
 
 ## Stage 4: Required LLM planning
 
-Every request is planned before any integration tool can execute, including direct-conversation, Calendar, Gmail, and memory requests. The LLM remains the primary planner, while deterministic intent checks enforce the registered-tool boundary and provide a safe fallback for recoverable planning errors.
+Requests that may use an integration are planned before any tool can execute. Direct-conversation requests normally pass through the planner; requests with an explicit Google-access prohibition, hypothetical/provided email analysis, or sensitive/out-of-scope classification bypass tool planning and proceed to response synthesis with no Google tools selected. For other requests, the LLM proposes a plan and deterministic intent checks enforce the registered-tool boundary and provide a safe fallback for recoverable planning errors.
 
-The planner receives the original message unchanged, relevant memory context, non-authoritative intelligence hints, and registered lookup tool descriptions and argument schemas. It keeps requested topics, named entities, search terms, and Gmail queries as separate values; task verbs such as "review" and "identify" are not search entities. For availability, a calendar lookup reads the authenticated user's primary calendar only; it cannot establish another person's or a group's availability. Time interpretation uses an explicit request timezone, the saved user timezone, then configurable `APP_TIME_ZONE`. Relative weekdays and clock-time requests are normalized to inclusive local date bounds before Calendar argument validation. For a request to arrange a future meeting using past meeting patterns, it can select the read-only `calendar_scheduling_lookup`, which retrieves matching history and future commitments independently. Generic named-group suffixes such as "team" are removed from its historical event query, while the original query is retained in the result metadata. Natural-language time preferences are passed separately from the event query; scheduling resolves the requested period into inclusive local dates and returns those bounds with the timezone. Candidate intervals are ranked against an explicit preferred time/day-part and exclude overlaps with timed or all-day Calendar events. A scheduling recommendation never creates or modifies an event; when a reliable duration cannot be inferred, ask the user before proposing a definite interval. Candidate intervals do not establish attendee availability or personal working hours. Scheduling results are preserved in structured synthesis context and the response validator rejects generic summaries that do not identify a returned slot, duration limitation, or retrieval failure. Ollama and OpenAI implement `planRequest()` and return a structured decision. Memory search remains available to the backend but is not offered as a planner lookup choice. Example:
+The planner receives the original message unchanged, relevant memory context, non-authoritative intelligence hints, and registered lookup tool descriptions and argument schemas. It keeps requested topics, named entities, search terms, and Gmail queries as separate values; task verbs such as "review" and "identify" are not search entities. For availability, a calendar lookup reads the authenticated user's primary calendar only; it cannot establish another person's or a group's availability. Time interpretation uses an explicit request timezone, the saved user timezone, then configurable `APP_TIME_ZONE`. Relative weekdays and clock-time requests are normalized to inclusive local date bounds before Calendar argument validation. For a request to arrange a future meeting using past meeting patterns, it can select the read-only `calendar_scheduling_lookup`, which retrieves matching history and future commitments independently. Generic named-group suffixes such as "team" are removed from its historical event query, while the original query is retained in the result metadata. Natural-language time preferences are passed separately from the event query; scheduling resolves the requested period into inclusive local dates and returns those bounds with the timezone. Candidate intervals are ranked against an explicit preferred time/day-part and exclude overlaps with timed or all-day Calendar events. A scheduling recommendation never creates or modifies an event; when a reliable duration cannot be inferred, ask the user before proposing a definite interval. Candidate intervals do not establish attendee availability or personal working hours. Scheduling results are preserved in structured synthesis context and the response validator rejects generic summaries that do not identify a returned slot, duration limitation, or retrieval failure. Memory search remains available to the backend but is not offered as a planner lookup choice. Example:
 
 ```json
 {
@@ -143,9 +178,9 @@ Allowed decisions are:
 | `request_clarification` | Ask the user for missing information |
 | `require_approval` | Evaluate the proposed action under the existing approval policy |
 
-A tool selection can include its name, arguments, priority, dependencies, and full-content requirement. A Zod schema validates every parsed model decision and emits structured issue paths for invalid fields. Optional decision properties may be omitted, but invalid values are rejected. A planner response may put its plan under a `decision` property; the parser unwraps that shape. On malformed JSON or schema errors, Vico records structured diagnostics and falls back only to matching registered lookups or a clarification; provider transport failures still surface and never activate this fallback. Unregistered or intent-mismatched selections are not executed.
+A tool selection can include its name, arguments, priority, dependencies, and full-content requirement. A Zod schema validates every parsed model decision and emits structured issue paths for invalid fields. Optional decision properties may be omitted, but invalid values are rejected. A planner response may put its plan under a `decision` property; the parser unwraps that shape. Ollama, OpenAI, and Groq implement `planRequest()` and return a structured decision. On malformed JSON or schema errors, Vico records structured diagnostics and falls back only to matching registered lookups or a clarification; provider transport failures still surface and never activate this fallback. Unregistered or intent-mismatched selections are not executed.
 
-The backend validates each selected tool's name and arguments independently, records invalid tools, and executes only valid tools. A validation failure blocks tools that depend on the invalid result, while unrelated valid tools may proceed. Every executable tool still passes through its registered authorization and approval checks. Confidence is optional metadata and does not override an explicit tool action. `execute_multiple_tools` requires at least two valid planned tools. Calendar timezone precedence is: an explicit valid IANA identifier in the request, the user's saved timezone, then `APP_TIME_ZONE` (default `Africa/Nairobi`). Planner-generated timezone strings are not trusted as user preferences and are replaced before schema validation. An explicitly requested but invalid timezone is rejected rather than silently overridden. Before strict tool argument validation, Calendar arguments are normalized against the original request: recognized periods and relative dates are mapped to supported values, planner-invented dates are removed, explicit ISO dates are preserved, generic or empty queries are omitted, and Gmail-only `maxResults` and `requiresFullContent` arguments are removed from Calendar lookups. A request for recent events or the last 30 days is represented by timezone-local explicit date bounds rather than an unsupported period.
+The backend validates each selected tool's name and arguments independently, records invalid tools, and executes only valid tools. A validation failure blocks tools that depend on the invalid result, while unrelated valid tools may proceed. Every executable tool still passes through its registered authorization and approval checks. Confidence is optional metadata and does not override an explicit tool action. `execute_multiple_tools` requires at least two valid planned tools. Calendar timezone precedence is: an explicit valid IANA identifier in the request, the user's saved timezone, then `APP_TIME_ZONE` (default `Africa/Nairobi`). Planner-generated timezone strings are not trusted as user preferences and are replaced before schema validation. An explicitly requested but invalid timezone is rejected rather than silently overridden. Before strict tool argument validation, Calendar arguments are normalized against the original request: recognized periods and relative dates are mapped to supported values, planner-invented dates are removed, explicit ISO and named-month dates are preserved, generic or empty queries are omitted, and Gmail-only `maxResults` and `requiresFullContent` arguments are removed from Calendar lookups. A request for recent events or the last 30 days is represented by timezone-local explicit date bounds rather than an unsupported period.
 
 Calendar lookup supports `yesterday`, `today`, `this_morning`, `this_afternoon`, `tonight`, `tomorrow`, `this_week`, `this_weekend`, `next_week`, `last_week`, `this_month`, `last_month`, `next_month`, and `upcoming`. Explicit dates use inclusive `startDate`/`endDate` values in `YYYY-MM-DD` form and are converted to timezone-aware half-open Google API bounds. The planner should only set Calendar's `q` for a specific event/person/place, not generic words from the request.
 
@@ -249,6 +284,8 @@ Event: `ai.tool.execution.completed`
 
 `ai.planner.decision.received`, `ai.execution.decision`, `ai.tool.plan_validation.started`, `ai.tool.plan_validation.succeeded`, and `ai.tool.plan_validation.failed` make the transition from planner selection through registry validation visible. `ai.tool.execution.started` indicates the registry call is beginning. `ai.tool.execution.completed` or `ai.tool.execution.failed`, followed by `ai.tool.result`, identifies whether it returned successfully. The result event includes only status, result size, record count, and safe error code; it never includes calendar details or email bodies. Validation traces retain the rejected arguments for diagnosis under the trace sanitizer, while operational logs continue to report safe reason categories without argument values.
 
+The execution trace is keyed by a per-turn execution ID and records the flow ID, an HMAC-derived user reference, intent, final selected tools, planner output, per-tool status/count/error code, evidence-evaluation outcome, clarification decision, response category, and fallback reason. Tool result bodies, message text, and raw provider results are not copied into diagnostic traces. Ordinary logs redact `userId`; diagnostic records use the per-turn execution ID and HMAC-derived user reference.
+
 Timing: `toolMs`
 
 ### Gmail message retrieval and interpretation
@@ -259,7 +296,9 @@ Message bodies are converted from HTML to bounded plain text and limited to 3,50
 
 The Gmail results are ranked using requested entity/topic evidence and contextual identity evidence before being supplied to response synthesis. Direct subject/sender matches, indirect message-body or initiator matches, potential keyword matches, and unrelated candidates have distinct labels, numeric scores, and evidence. Unrelated candidates are excluded from synthesis but retained as metadata for the execution dashboard. Recency breaks ties only; it cannot outrank stronger relevance evidence. A successful empty list remains distinct from a failed or partial search.
 
-For requests that explicitly ask to connect Gmail and Calendar, sentence-start words are not treated as entities, generic Calendar `q` terms are removed, and an unbounded “closest upcoming” request searches the upcoming range rather than assuming this week. Gmail candidates must contain meeting, response, deadline, task, or commitment evidence to remain relevant. Synthesis analysis records only evidence-supported email/event relationships; the fallback reports that no clear connection was found when there is no match or either source is unavailable. The dashboard Context view exposes this analysis alongside the independent tool outcomes.
+For requests that explicitly ask to connect Gmail and Calendar, sentence-start words are not treated as entities, generic Calendar `q` terms are removed, and an unbounded “closest upcoming” request searches the upcoming range rather than assuming this week. Gmail candidates must contain meeting, response, deadline, task, or commitment evidence to remain relevant. Synthesis analysis records only evidence-supported email/event relationships. When no relationship is supported, the fallback reports each source's findings independently; it distinguishes successful empty results from failed, invalid, and partial lookups and never describes a failed lookup as empty. A planner clarification that introduces name alternatives absent from the current request does not override an otherwise clear tool plan. The dashboard Context view exposes the analysis alongside independent tool outcomes.
+
+Project status, progress, and update questions naming a project are a cross-source exception: the backend requires both Gmail and Calendar lookups, searches by the full question and project name, and treats matching project records as relevant even without meeting or deadline signals. Calendar findings are limited to events matching the named project. Synthesis summarizes supported findings and includes a team follow-up. Only when both searches complete without relevant findings does the response use the configured no-data message; failed or incomplete searches remain explicitly unknown.
 
 ### Calendar event interpretation
 
@@ -281,9 +320,9 @@ The provider receives:
 - one or more tool names
 - each tool's success status
 - actual retrieved data or tool error
-- a backend-derived execution state (`success`, `success_empty`, `partial`, `authentication_required`, `unauthorized`, or `failed`) and result count where applicable
+- a backend-derived execution state (`success`, `success_empty`, `partial`, `invalid_arguments`, `authentication_required`, `unauthorized`, or `failed`) and result count where applicable
 
-The original user message is retained as a separate synthesis input. The execution state is derived by the backend from the registered tool outcome, never inferred from email/calendar content. Single-tool empty outcomes and supported authentication, authorization, and failure outcomes receive a deterministic grounded response, preventing a model from turning no matches into an access denial. For successful results, model synthesis remains enabled; an unsupported generic access/privacy denial is replaced with a concise response grounded in structured analysis. Partial Gmail retrieval keeps available messages and marks the result incomplete. When generation fails, the context-aware deterministic fallback uses the same evidence analysis and reports retrieval limitations; Gmail results cannot enter a Calendar-specific formatter.
+The original latest user message is retained as a separate synthesis input. The execution state is derived by the backend from the registered tool outcome, never inferred from email/calendar content. Results and selected tools are local to the current orchestrator invocation; completed Gmail/Calendar results and plans are not reloaded into a later unrelated turn. Persistent booking state is handled by the separate booking state machine, and general-purpose conversation history is not passed to this orchestrator. Successful empty results, invalid arguments, authentication/authorization failures, execution failures, and partial retrieval remain distinct. Cross-source fallback responses summarize Gmail and Calendar independently, disclose incomplete or failed lookups, and state when there is insufficient evidence to establish a relationship or scheduling conflict. For successful results, model synthesis remains enabled; an unsupported generic access/privacy denial is replaced with a concise response grounded in structured analysis. When generation fails or response validation rejects model output, the context-aware deterministic fallback uses only the current turn's evidence analysis.
 
 The synthesis prompt declares tool result data to be untrusted and authoritative for retrieved facts. For multi-topic reviews, it is instructed to connect evidence chronologically, distinguish facts from interpretations and recommendations, assess opportunities, obligations, deadlines, risks, and missing information, cite source subjects/dates, and never fabricate findings to satisfy a requested ranking. The provider must:
 
@@ -306,6 +345,12 @@ Synthesis logs include provider, model, duration, original-message length rather
 At `LOG_LEVEL=debug`, `ai.model.input` records non-sensitive request metadata (message length, context and result counts/status, serialized analysis/tool-context character counts, and model options), not message contents, memory facts, or retrieved calendar/email data. The `flowId` ties it to the preceding lookup result and subsequent provider response.
 
 Timing: `synthesisMs`
+
+### WhatsApp customer reply composition
+
+Before delivery, WhatsApp responses pass through `composeReply()` with the customer's original message and a bounded summary containing intent, requested time, availability, up to two alternatives, and booking status. The compose step does not receive tool results, memory context, or the internal synthesis response. It uses a friendly, concise WhatsApp system prompt, temperature `0.7`, and a `120`-token limit. If the generated reply contains internal lookup terms or exceeds three lines, it is regenerated once with a reminder.
+
+The code appends `— Powered by Vico AI` on its own line after composition. Human-sent messages are not modified. Stored message records have a `sent_by_ai` boolean, and the dashboard labels delivered AI replies with an “AI replied” badge.
 
 ## Stage 8: WhatsApp delivery
 
@@ -411,7 +456,7 @@ Tool and provider inputs are sanitized for common secret field names and credent
 | Planning provider failure | Planning error is logged and surfaced; no integration executes |
 | Malformed planning JSON or schema | Structured field issues are recorded; a registered-intent fallback or clarification is used only when recoverable |
 | Unregistered or intent-mismatched tool | The selection is replaced by a matching registered plan or clarification; the invented tool is never executed |
-| Invalid arguments | The invalid tool is skipped and recorded; dependent work cannot proceed |
+| Invalid arguments | The invalid tool is skipped and recorded as `invalid_arguments`; dependent work cannot proceed |
 | Tool execution failure | Structured failed tool result is passed to synthesis |
 | Gmail API failure | Returned as a structured failure and distinguished from an empty successful result |
 | Empty successful result | Distinguished from failure and returned as no matching records |
@@ -433,10 +478,11 @@ Tool and provider inputs are sanitized for common secret field names and credent
 7. ai.tool.execution.started begins CalendarService.listEvents().
 8. ai.tool.execution.completed returns actual events or a structured failure/empty result.
 9. ai.synthesis.started supplies the original message, context, and actual tool result.
-10. ai.synthesis.completed generates the final response.
-11. ai.delivery.started submits the response to WhatsApp.
-12. ai.delivery.completed records API acceptance or failure.
-13. ai.request.completed records total duration and the final workflow state.
+10. ai.synthesis.completed generates internal response context.
+11. compose_reply produces the customer-facing response from the bounded summary.
+12. ai.delivery.started submits the response, including its disclosure footer, to WhatsApp.
+13. ai.delivery.completed records API acceptance or failure.
+14. ai.request.completed records total duration and the final workflow state.
 ```
 
 Every event carries the same flow ID, allowing the complete lifecycle to be searched and traced end to end.
@@ -446,6 +492,7 @@ Every event carries the same flow ID, allowing the complete lifecycle to be sear
 `test/intelligence.test.ts` covers:
 
 - natural-language calendar availability and time-expression classification
+- customer-intent categorization, including sensitive-request integration suppression
 - entity extraction from availability questions and ambiguity clarification
 - scheduling requests without explicit calendar wording
 - exact and misspelled birthday lookups
@@ -477,6 +524,8 @@ Every event carries the same flow ID, allowing the complete lifecycle to be sear
 `test/ai-provider.test.ts` also verifies optional planning fields, malformed JSON, and structured schema issue paths. Routing tests verify malformed planner recovery, intent-mismatched tool replacement, and timezone-local named weekday resolution.
 
 `test/whatsapp-booking-conversation.test.ts` exercises multi-message field merging and corrections, offered-time selection, short topic/time replies, unrelated messages, sender isolation, service reconstruction, expiration, webhook message deduplication, calendar failures/empty availability, confirmed event creation, and Africa/Nairobi relative date resolution.
+
+`test/whatsapp-compose-reply.test.ts` checks the customer-facing examples, bounded compose input, banned internal terms, single retry behavior, and disclosure footer.
 
 ## Current operational limitations
 

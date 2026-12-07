@@ -26,7 +26,7 @@ export const users = pgTable('users', {
   displayName: varchar('display_name', { length: 255 }),
   status: userStatusEnum('status').notNull().default('active'),
   locale: varchar('locale', { length: 16 }).default('en'),
-  timezone: varchar('timezone', { length: 64 }).default('UTC'),
+  timezone: varchar('timezone', { length: 64 }).default('Africa/Nairobi'),
   consentVersion: numeric('consent_version', { precision: 8, scale: 0 }).default('1'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -79,12 +79,42 @@ export const whatsappBookingConversations = pgTable('whatsapp_booking_conversati
     .on(table.ownerUserId, table.senderPhone),
 ]);
 
+export const aiConversations = pgTable('ai_conversations', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  conversationKey: varchar('conversation_key', { length: 255 }).notNull(),
+  summary: text('summary').notNull().default(''),
+  bookingState: jsonb('booking_state').$type<{
+    date: string | null;
+    time: string | null;
+    durationMinutes: number | null;
+    meetingType: 'in_person' | 'online' | null;
+    status: 'none' | 'proposed' | 'consented' | 'confirmed' | 'cancelled';
+  }>().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('ai_conversations_owner_key_uidx')
+    .on(table.ownerUserId, table.conversationKey),
+]);
+
+export const aiConversationMessages = pgTable('ai_conversation_messages', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  conversationId: uuid('conversation_id').notNull()
+    .references(() => aiConversations.id, { onDelete: 'cascade' }),
+  role: varchar('role', { length: 16 }).notNull(),
+  content: text('content').notNull(),
+  sentByAi: boolean('sent_by_ai').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const whatsappProcessedMessages = pgTable('whatsapp_processed_messages', {
   id: uuid('id').primaryKey().defaultRandom(),
   ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   senderPhone: varchar('sender_phone', { length: 32 }).notNull(),
   externalMessageId: varchar('external_message_id', { length: 255 }).notNull(),
   response: text('response').notNull(),
+  sentByAi: boolean('sent_by_ai').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   uniqueIndex('whatsapp_processed_messages_owner_sender_external_uidx')
@@ -100,6 +130,7 @@ export const messages = pgTable('messages', {
   contentHash: varchar('content_hash', { length: 128 }),
   externalMessageId: varchar('external_message_id', { length: 255 }),
   direction: varchar('direction', { length: 16 }).notNull().default('inbound'),
+  sentByAi: boolean('sent_by_ai').notNull().default(false),
   status: varchar('status', { length: 32 }).notNull().default('received'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   processedAt: timestamp('processed_at', { withTimezone: true }),

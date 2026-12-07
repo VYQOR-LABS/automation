@@ -1,4 +1,44 @@
-## Vico AI
+## vicoAI
+
+### Run the complete stack with Docker Compose
+
+Docker Compose runs the vicoAI API and background workers with PostgreSQL and
+Redis. It applies database migrations before starting the application and
+persists database and queue data in named volumes.
+
+If you do not have a `.env` file yet, start with the supplied example:
+
+```sh
+cp .env.docker.example .env
+```
+
+If `.env` already exists, merge the required settings from
+`.env.docker.example` into it rather than overwriting your existing secrets.
+
+Edit `.env`: set `POSTGRES_PASSWORD` to a URL-safe random value (for example,
+`openssl rand -hex 32`), set a long random `VICO_DASHBOARD_TOKEN`, and configure
+your AI provider. The example uses Ollama on the Docker host; install the
+configured model there or change `OLLAMA_BASE_URL` to your secured provider.
+Configure Google and WhatsApp values if those integrations are needed.
+
+Start vicoAI:
+
+```sh
+docker compose up --build -d
+docker compose ps
+docker compose logs -f app
+```
+
+Open [http://localhost:3000/dashboard](http://localhost:3000/dashboard). The
+dashboard uses `VICO_DASHBOARD_TOKEN` from `.env`. Stop the stack with
+`docker compose down`; persistent data remains in Docker volumes. To remove
+that data as well, use `docker compose down --volumes`.
+
+The app image is named `vicoai:local`; the Compose project and containers use
+the `vicoai` name. `.env` is excluded from the Docker build context and should
+never be committed. By default, Docker publishes the app only on
+`127.0.0.1`; set `DOCKER_BIND_ADDRESS=0.0.0.0` only when intentionally exposing
+it behind appropriate network controls and an authentication boundary.
 
 ### AI provider configuration
 
@@ -42,6 +82,17 @@ OPENAI_MODEL=gpt-4o-mini
 `OPENAI_API_KEY` is required only when OpenAI is selected. The AI response
 includes the selected provider and model in its metadata.
 
+To use Groq, configure its API key and model:
+
+```dotenv
+AI_PROVIDER=groq
+GROQ_API_KEY=your-api-key
+GROQ_AI_MODEL=llama-3.3-70b-versatile
+```
+
+`GROQ_API_KEY` is required only when Groq is selected. Groq uses its
+OpenAI-compatible chat completions API.
+
 ### AI orchestration and request flow logs
 
 The complete planning → validation → tool execution → synthesis → WhatsApp
@@ -55,6 +106,29 @@ refresh, and refresh persistence log only operation metadata and timings.
 Tokens, authorization codes, email contents, calendar event contents, and Gmail
 search queries are not included. The default `LOG_LEVEL=info` includes these
 lifecycle logs.
+
+### Synthetic assistant evaluation
+
+Run the assistant evaluation with fixed synthetic Calendar and mailbox tools:
+
+```sh
+npm run assistant:evaluate -- --dry-run
+npm run assistant:evaluate
+```
+
+The first command validates the suite without making model calls. The baseline
+command runs the golden cases through the real orchestration and booking paths,
+then asks a separately configured reviewer model to score each reply. Set
+`ASSISTANT_EVAL_REVIEW_MODEL` to a model different from the configured assistant
+model before running it. Model credentials must already be configured for the
+selected provider; the evaluator does not access real Calendar, mailbox, memory,
+or WhatsApp services. Generated run records are written with owner-only file
+permissions under the ignored `.assistant-evaluation/runs/` directory. Each run
+is capped at 40 cases, 180 provider calls, 120,000 estimated tokens, and a
+conservative estimated cost of $2.
+
+The baseline does not change prompts or settings. Review its report before
+starting any tuning rounds.
 
 ### Internal execution dashboard
 
@@ -85,6 +159,12 @@ endpoints are protected by the dashboard bearer token. SSE uses database
 polling, so updates and reconnect replay work across app processes; a dropped
 browser connection does not cancel execution.
 
+The API playground includes a conversation key, defaulting to `test-001`.
+Requests with the same key reuse persisted conversation history and booking
+state; use a different key for an isolated conversation or select **Clear
+conversation** to reset the current key. The server sends at most the latest
+20 messages to the model along with the booking-state summary.
+
 Execution records are retained for 30 days. Credentials and email addresses
 are redacted; email bodies, snippets, and raw bodies are omitted from persisted
 trace fields. Oversized text fields include an explicit truncation marker.
@@ -102,6 +182,16 @@ resolves one internal owner row in PostgreSQL and links it to the WhatsApp
 integration identified by the configured phone-number and business-account
 IDs. This internal UUID continues to back memory, approval, and audit foreign
 keys; `APP_OWNER_USER_ID` is not required.
+
+Configure the Meta WhatsApp webhook callback as
+`https://<public-app-host>/api/webhooks/whatsapp` for both verification and
+event delivery. The host must be publicly reachable over HTTPS. Set Meta's
+Verify Token to the same value as `WHATSAPP_VERIFY_TOKEN`; set
+`WHATSAPP_WEBHOOK_SECRET` to the Meta app secret used to sign webhook payloads.
+These are different values. In the Meta app's WhatsApp webhook configuration,
+subscribe the WhatsApp Business Account to the `messages` field. Keep
+`WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BUSINESS_ACCOUNT_ID` aligned with the
+phone number and business account subscribed in Meta.
 
 Meta webhook requests must have a valid `WHATSAPP_WEBHOOK_SECRET` signature and
 match the configured receiving phone-number and business-account IDs. Any

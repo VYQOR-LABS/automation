@@ -12,6 +12,12 @@ export type IntentCategory =
   | 'direct_conversation'
   | 'follow_up';
 
+export type CustomerIntentCategory =
+  | 'availability_booking'
+  | 'information_lookup'
+  | 'general'
+  | 'out_of_scope_sensitive';
+
 export type ExtractedEntity = {
   original: string;
   kind: 'person' | 'organization' | 'event' | 'date' | 'location' | 'unknown';
@@ -24,7 +30,11 @@ export type ExtractedEntity = {
 export type IntelligenceDecision = {
   normalizedMessage: string;
   intent: IntentCategory;
+  customerIntent: CustomerIntentCategory;
+  projectStatusRequest: boolean;
+  projectName?: string;
   tools: string[];
+  googleLookupSuppressed: boolean;
   entities: ExtractedEntity[];
   requestedPerson?: string;
   booking?: {
@@ -83,6 +93,12 @@ function normalize(value: string) {
     .replace(/\b(paymant|peyment)\b/g, 'payment')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function extractProjectName(message: string) {
+  const match = /\b(?:status|progress|updates?|update)\s+(?:of|for|on)\s+(?:the\s+)?([a-z0-9][a-z0-9_-]*(?:\s+[a-z0-9][a-z0-9_-]*){0,2})\s+project\b/i
+    .exec(message);
+  return match?.[1]?.trim();
 }
 
 function extractRequestedPerson(message: string) {
@@ -156,6 +172,8 @@ function extractBookingDateExpression(message: string) {
 }
 
 function extractPreferredTime(message: string) {
+  if (/\b(?:at\s+)?(?:noon|midday)\b/i.test(message)) return '12:00';
+  if (/\b(?:at\s+)?midnight\b/i.test(message)) return '00:00';
   const match = /\b(?:at|around|about|by)\s+(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
   if (!match) return undefined;
   let hour = Number(match[1]) % 12;
@@ -219,6 +237,15 @@ export class IntelligenceService {
 
     const tools: string[] = [];
     let intent: IntentCategory = 'direct_conversation';
+    const explicitGoogleAccessProhibition =
+      /\b(?:do not|don't|dont|never)\s+(?:access|use|check|search|read|look(?:\s+at)?|open|retrieve)\b.{0,40}\b(?:gmail|google mail|emails?|inbox|calendar)\b/i
+        .test(message);
+    const hypotheticalContentAnalysis =
+      /\b(?:hypothetical|sample|example|pasted|provided)\b.{0,60}\b(?:customer\s+)?(?:email|message|complaint)\b|\b(?:customer\s+)?(?:email|message|complaint)\b.{0,60}\b(?:hypothetical|sample|example|pasted|provided)\b/i
+        .test(message) &&
+      /\b(?:analy[sz]e|review|rewrite|draft|compose|prepare|respond|reply|summari[sz]e|explain)\b/i
+        .test(message);
+    const googleLookupSuppressed = explicitGoogleAccessProhibition || hypotheticalContentAnalysis;
     const emailSource = /\b(in my|from my|on my)?\s*(emails?|gmail|inbox|messages?)\b/.test(lower) ||
       /\bemail invitation(s)?\b|\binvitations?\b|\bdid anyone (send|email)\b/.test(lower) ||
       /\b(?:did|has|have)\b.{0,80}\b(?:send|email|share|invite|write)\b/.test(lower);
@@ -226,21 +253,56 @@ export class IntelligenceService {
     const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,120}\b(?:meeting|session|appointment|event)\b|\b(?:meeting|appointment)\b.{0,100}\bwhen\s+(?:both|everyone|all)\b/i
       .test(message);
     const asksPersonalSchedule = /\b(what|which|do i have|am i|show me)\b.*\b(meetings?|appointments?|events?|schedule|scheduled)\b/.test(lower);
-    const calendarAvailability = /\b(?:available|availability|free|open)\b|\bfree time\b|\bsuitable time\b|\b(?:attend|join|make it)\b.{0,80}\b(?:meeting|appointment|event)\b/.test(lower);
+    const calendarAvailability = /\b(?:available|availability|free|open|slot|slots)\b|\bfree time\b|\bsuitable time\b|\b(?:attend|join|make it)\b.{0,80}\b(?:meeting|appointment|event)\b/.test(lower);
+    const slotRequest = /\b(?:any slot|available times?|what(?:'s| is) open|when can we (?:meet|talk)|when are you (?:free|available)|what times? (?:work|are available))\b/i.test(lower);
     const calendarEventDetails = /\b(?:details?|location|organizer|attendees?|participants?)\b.{0,80}\b(?:meeting|appointment|event)\b|\b(?:meeting|appointment|event)\b.{0,80}\b(?:details?|location|organizer|attendees?|participants?)\b/.test(lower);
     const asksCalendarLookup = calendarSource ||
       asksPersonalSchedule ||
       /\b(?:meetings?|appointments?|events?|calendar events?|what is on my calendar|upcoming|coming up)\b/.test(lower) ||
       /\banything\s+scheduled\b/.test(lower);
     const explicitBirthday = /\bbirthday\b|\bbday\b/.test(lower);
+    const sensitiveRequest =
+      /\b(?:price|pricing|cost|payment|payments|paid|invoice|invoices|money|budget|salary|contract|contracts|agreement|agreements|dispute|disputes|legal|lawyer|attorney|refund|bank details|account number|password|passcode|private key|secret)\b/i
+        .test(message);
+    const projectInformationRequest =
+      /\b(?:project|deadline|due date|submission|submit|delivery|deliver|handover|launch|demo|go[\s-]?live|meeting|appointment|event|invoice|payment|proposal|timeline)\b/i
+        .test(lower);
+    const projectStatusRequest =
+      /\b(?:status|progress|updates?|update)\b/i.test(lower) &&
+      /\bproject\b/i.test(lower);
+    const projectName = projectStatusRequest ? extractProjectName(message) : undefined;
+    const customerIntent: CustomerIntentCategory = sensitiveRequest && !emailSource
+      ? 'out_of_scope_sensitive'
+      : slotRequest || calendarAvailability || calendarScheduling
+        ? 'availability_booking'
+        : projectInformationRequest || emailSource || calendarSource ||
+            asksPersonalSchedule || asksCalendarLookup || explicitBirthday
+          ? 'information_lookup'
+          : 'general';
+    const emailMeetingAvailability = emailSource &&
+      calendarAvailability &&
+      /\b(?:meeting|appointment|session|discussion|call)\b/.test(lower);
 
-    if (emailSource) {
+    if (googleLookupSuppressed) {
+      intent = 'direct_conversation';
+    } else if (customerIntent === 'out_of_scope_sensitive') {
+      intent = 'direct_conversation';
+    } else if (emailMeetingAvailability) {
+      intent = 'calendar_scheduling';
+      tools.push('gmail_search', 'calendar_scheduling_lookup');
+    } else if (projectStatusRequest) {
+      intent = 'gmail_search';
+      tools.push('gmail_search', 'calendar_lookup');
+    } else if (emailSource) {
       intent = 'gmail_search';
       tools.push('gmail_search');
       if (calendarSource) tools.push('calendar_lookup');
     } else if (explicitBirthday) {
       intent = 'birthday_lookup';
       tools.push('calendar_lookup');
+    } else if (slotRequest) {
+      intent = 'calendar_scheduling';
+      tools.push('calendar_scheduling_lookup');
     } else if (calendarScheduling) {
       intent = 'calendar_scheduling';
       tools.push('calendar_scheduling_lookup');
@@ -315,7 +377,11 @@ export class IntelligenceService {
     return {
       normalizedMessage,
       intent,
+      customerIntent,
+      projectStatusRequest,
+      ...(projectName ? { projectName } : {}),
       tools,
+      googleLookupSuppressed,
       entities,
       ...(requestedPerson ? { requestedPerson } : {}),
       ...(booking ? { booking } : {}),
@@ -340,7 +406,7 @@ export class IntelligenceService {
     }
 
     const words = message.split(' ').filter((word) => word.length >= 3);
-    const stop = new Set(['about', 'have', 'that', 'email', 'gmail', 'what', 'when', 'with', 'from', 'sent', 'birthday', 'calendar', 'please', 'find']);
+    const stop = new Set(['about', 'have', 'that', 'email', 'gmail', 'what', 'when', 'with', 'from', 'sent', 'birthday', 'calendar', 'please', 'find', 'any', 'slot', 'slots', 'available', 'availability', 'free', 'open', 'next', 'week']);
     for (const word of words) {
       const normalizedWord = normalize(word);
       if (stop.has(normalizedWord) || /^\d/.test(word)) continue;
@@ -364,7 +430,10 @@ export class IntelligenceService {
             confidence: 1,
             evidence: `exact name match for ${word}`,
           });
-        } else if (normalizedWord === alias || fuzzySimilarity(normalizedWord, alias) >= 0.72) {
+        } else if (
+          normalizedWord === alias ||
+          (normalizedWord.length >= 5 && fuzzySimilarity(normalizedWord, alias) >= 0.82)
+        ) {
           for (const name of names) candidates.push({ value: name, confidence: fuzzySimilarity(normalizedWord, name), evidence: `name or alias match for ${word}` });
         }
       }
@@ -396,9 +465,9 @@ export class IntelligenceService {
       'vico', 'schedule', 'arrange', 'book', 'plan', 'meeting', 'appointment',
       'session', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday',
       'saturday', 'sunday', 'am', 'pm',
-      'a', 'an', 'and', 'are', 'as', 'be', 'can', 'do', 'for', 'i', 'if',
+      'a', 'an', 'and', 'any', 'are', 'as', 'be', 'can', 'do', 'for', 'i', 'if',
       'in', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'so', 'than',
-      'the', 'there', 'this', 'to', 'we', 'you',
+      'the', 'there', 'this', 'to', 'we', 'you', 'available', 'availability', 'free', 'open', 'slot', 'slots', 'next', 'week',
     ]);
     const capitalized = originalMessage.matchAll(/\b[A-Z][\p{L}\d&.-]*(?:\s+[A-Z][\p{L}\d&.-]*){0,2}\b/gu);
     for (const match of capitalized) {
@@ -472,6 +541,21 @@ export class IntelligenceService {
     ].filter((entity) => entity.length >= 3 && !SEARCH_STOP_WORDS.has(entity)))];
     const terms = [...new Set(decision.searchTerms.map(normalize).filter((term) =>
       term.length >= 3 && !SEARCH_STOP_WORDS.has(term)))];
+    const meetingEmailIntent = decision.intent === 'calendar_scheduling' &&
+      decision.tools.includes('gmail_search') &&
+      /\b(?:meeting|appointment|session|discussion|call)\b/.test(decision.normalizedMessage) &&
+      /\b(?:email|emails|gmail|inbox|message)\b/.test(decision.normalizedMessage);
+    const genericMeetingTerms = new Set([
+      'meeting', 'appointment', 'session', 'discussion', 'call', 'available',
+      'availability', 'schedule', 'scheduling', 'confirm', 'reschedule', 'client',
+      'customer', 'email', 'gmail', 'inbox', 'message', 'request', 'website',
+      'web site', 'project', 'remaining work', 'next steps', 'pending tasks',
+      'delivery', 'tomorrow', 'today', 'yesterday',
+    ]);
+    const projectContextTerms = [...new Set([
+      ...entities,
+      ...topics,
+    ].filter((term) => !genericMeetingTerms.has(term)))];
 
     return messages.map((value) => {
         const message = value && typeof value === 'object'
@@ -489,6 +573,47 @@ export class IntelligenceService {
           typeof message.interpretation === 'object'
           ? message.interpretation as Record<string, unknown>
           : {};
+        const conversation = isRecord(message.conversation) ? message.conversation : {};
+        const threadMessages = Array.isArray(conversation.messages)
+          ? conversation.messages.filter((entry): entry is Record<string, unknown> =>
+              Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)))
+          : [];
+        const threadText = threadMessages.map((entry) => normalize([
+          typeof entry.subject === 'string' ? entry.subject : '',
+          typeof entry.from === 'string' ? entry.from : '',
+          typeof entry.to === 'string' ? entry.to : '',
+          typeof entry.snippet === 'string' ? entry.snippet : '',
+          typeof entry.body === 'string' ? entry.body : '',
+        ].join(' '))).join(' ');
+        const completeThreadText = `${messageText} ${threadText}`;
+        const threadInterpretations = threadMessages.map((entry) =>
+          entry.interpretation && typeof entry.interpretation === 'object'
+            ? entry.interpretation as Record<string, unknown>
+            : {});
+        const hasHumanMeetingRequest = [
+          messageInterpretation,
+          ...threadInterpretations,
+        ].some((interpretation) =>
+          interpretation.meetingRequest === true &&
+          !['automated_notification', 'marketing', 'transactional']
+            .includes(String(interpretation.communicationType ?? '')));
+        const legacyMeetingRequestSignal = !isRecord(message.interpretation) &&
+          /\b(?:meeting|appointment|conference|call|session|interview|event|invitation|invite)\b/i
+            .test(completeThreadText) &&
+          /\b(?:request|schedule|reschedule|meet|join|attend|available|availability|confirm|propose|could we|can we|would you|what time)\b/i
+            .test(completeThreadText);
+        const hasMeetingRequestEvidence = hasHumanMeetingRequest || legacyMeetingRequestSignal;
+        const projectContextMatches = projectContextTerms.filter((term) =>
+          containsPhrase(completeThreadText, term));
+        const threadMeetingMessage = threadMessages.find((entry) => {
+          const interpretation = entry.interpretation &&
+            typeof entry.interpretation === 'object'
+            ? entry.interpretation as Record<string, unknown>
+            : {};
+          return interpretation.meetingRequest === true &&
+            !['automated_notification', 'marketing', 'transactional']
+              .includes(String(interpretation.communicationType ?? ''));
+        });
         const initiator = messageInterpretation.humanInitiator &&
           typeof messageInterpretation.humanInitiator === 'object'
           ? messageInterpretation.humanInitiator as Record<string, unknown>
@@ -509,7 +634,10 @@ export class IntelligenceService {
             (allPersonTokensPresent(initiatorText) || allPersonTokensPresent(recipient)),
         );
         const entitySubjectMatches = entities.filter((entity) =>
-          containsPhrase(subject, entity) || containsPhrase(sender, entity));
+          requestedEntities.some((requestedEntity) =>
+            requestedEntity.includes('@') && normalize(requestedEntity) === entity)
+            ? subject.includes(entity) || sender.includes(entity)
+            : containsPhrase(subject, entity) || containsPhrase(sender, entity));
         const entityBodyMatches = entities.filter((entity) => containsPhrase(body, entity));
         const topicSubjectMatches = topics.filter((topic) => containsPhrase(subject, topic));
         const topicBodyMatches = topics.filter((topic) => containsPhrase(body, topic));
@@ -524,25 +652,44 @@ export class IntelligenceService {
         const interpretation = isRecord(message.interpretation) ? message.interpretation : {};
         const eventEvidence = strings(interpretation.eventEvidence);
         const responseEvidence = strings(interpretation.responseEvidence);
+        const subjectAndBody = `${subject} ${body}`;
         const commitmentSignal = /\b(?:deadline|due\s+(?:on|by)|task\s+(?:is|to)|please\s+(?:prepare|complete|submit|review|bring|send|confirm)|you\s+(?:must|need to|are expected to)|(?:i|we)\s+(?:will|shall)|we agreed|committed to)\b/i
-          .test(`${subject} ${body}`);
+          .test(subjectAndBody);
+        const meetingRequestSignal =
+          /\b(?:meeting|appointment|conference|call|session|interview|event|invitation|invite)\b/i
+            .test(subjectAndBody) &&
+          /\b(?:request|schedule|reschedule|meet|join|attend|available|availability|confirm|propose|could we|can we|would you|what time)\b/i
+            .test(subjectAndBody);
+        const unansweredActionSignal =
+          conversation.ownerRepliedAfterLatestIncoming === false &&
+          /\b(?:could you|can you|would you|please|let me know|what do you think|confirm|send|share|review|respond|reply|when can|are you able to)\b/i
+            .test(subjectAndBody);
         const crossSourceRequest = decision.tools.includes('gmail_search') &&
           decision.tools.includes('calendar_lookup');
+        const projectStatusRequest = decision.projectStatusRequest;
         const hasCrossSourceEvidence =
           interpretation.eventOrInvitation === true ||
           eventEvidence.length > 0 ||
           responseEvidence.length > 0 ||
-          commitmentSignal;
-        const relevance: NonNullable<RetrievalCandidate['relevance']> = crossSourceRequest &&
-            !hasCrossSourceEvidence
-          ? 'unrelated'
-          : directMatch ||
+          commitmentSignal ||
+          meetingRequestSignal ||
+          unansweredActionSignal;
+        const relevance: NonNullable<RetrievalCandidate['relevance']> = meetingEmailIntent
+          ? !hasMeetingRequestEvidence ||
+            (projectContextTerms.length > 0 && projectContextMatches.length === 0)
+            ? 'unrelated'
+            : directMatch || projectContextMatches.length > 0
+              ? 'direct_match'
+              : 'strong_contextual_match'
+          : crossSourceRequest && !projectStatusRequest && !hasCrossSourceEvidence
+            ? 'unrelated'
+            : directMatch ||
             entitySubjectMatches.length > 0 ||
             topicSubjectMatches.length > 0
           ? 'direct_match'
           : strongContextualMatch || entityBodyMatches.length > 0 || topicBodyMatches.length > 0
             ? 'strong_contextual_match'
-            : crossSourceRequest && hasCrossSourceEvidence
+            : crossSourceRequest && (projectStatusRequest || hasCrossSourceEvidence)
               ? 'related_mention'
               : personMentioned || matchedTerms.length >= 2
               ? 'related_mention'
@@ -550,9 +697,24 @@ export class IntelligenceService {
                 ? 'weak_mention'
                 : 'unrelated';
         const relevanceEvidence = [
-          ...(crossSourceRequest && !hasCrossSourceEvidence
+          ...(meetingEmailIntent && !hasMeetingRequestEvidence
+            ? ['candidate lacks a human-initiated meeting request']
+            : []),
+          ...(meetingEmailIntent && hasHumanMeetingRequest
+            ? ['thread contains a human-initiated meeting request']
+            : []),
+          ...(meetingEmailIntent && legacyMeetingRequestSignal
+            ? ['message contains an explicit meeting request but sender type is unavailable']
+            : []),
+          ...(meetingEmailIntent && projectContextTerms.length > 0 && projectContextMatches.length === 0
+            ? ['thread does not contain the requested project context']
+            : []),
+          ...projectContextMatches.map((term) => `thread contains requested project context: ${term}`),
+          ...(crossSourceRequest && !projectStatusRequest && !hasCrossSourceEvidence
             ? ['message contains no meeting, response, deadline, task, or commitment evidence for the cross-source request']
             : []),
+          ...(meetingRequestSignal ? ['message text contains an explicit meeting or event request'] : []),
+          ...(unansweredActionSignal ? ['incoming conversation has an unanswered actionable request'] : []),
           ...(directMatch ? ['requested person matches the message sender'] : []),
           ...(strongContextualMatch
             ? [allPersonTokensPresent(initiatorText)
@@ -570,7 +732,13 @@ export class IntelligenceService {
         ];
         const explicitlyUrgent =
           messageInterpretation.urgency === 'explicitly_urgent';
-        const relevanceScore = crossSourceRequest && !hasCrossSourceEvidence
+        const relevanceScore = meetingEmailIntent
+          ? !hasMeetingRequestEvidence ||
+            (projectContextTerms.length > 0 && projectContextMatches.length === 0)
+            ? 0
+            : 85 + Math.min(projectContextMatches.length, 5) * 3 +
+              (directMatch ? 10 : 0)
+          : crossSourceRequest && !projectStatusRequest && !hasCrossSourceEvidence
           ? 0
           : directMatch
           ? 100
@@ -598,7 +766,13 @@ export class IntelligenceService {
           ...(explicitlyUrgent ? ['explicitly urgent'] : []),
         ];
         return {
-          value,
+          value: threadMeetingMessage
+            ? {
+                ...message,
+                ...threadMeetingMessage,
+                conversation: message.conversation,
+              }
+            : value,
           score: relevanceScore + (explicitlyUrgent ? 1 : 0),
           evidence,
           relevance,

@@ -201,6 +201,89 @@ test('exact availability request checks the calendar without asking for duration
   assert.match(result.response!, /checked my connected primary calendar/i);
 });
 
+test('availability questions ask before booking and collect duration before final confirmation', async () => {
+  const { service, repository, calendar } = setup();
+  const availability = await send(service, 'Is Wilfred free tomorrow at noon?');
+
+  assert.equal(availability.handled, true);
+  assert.equal(repository.get()!.stage, 'AWAITING_BOOKING_CONSENT');
+  assert.match(availability.response!, /available tomorrow at 12pm/i);
+  assert.match(availability.response!, /would you like to schedule a meeting/i);
+  assert.equal(calendar.created.length, 0);
+
+  const consent = await send(service, 'Yes');
+  assert.equal(repository.get()!.stage, 'COLLECTING_INFORMATION');
+  assert.match(consent.response!, /how long should the session be/i);
+  assert.equal(calendar.created.length, 0);
+
+  const duration = await send(service, '30 minutes');
+  assert.equal(repository.get()!.stage, 'AWAITING_CONFIRMATION');
+  assert.match(duration.response!, /should i book a 30-minute meeting/i);
+  assert.equal(calendar.created.length, 0);
+
+  const confirmation = await send(service, 'Yes');
+  assert.equal(repository.get()!.stage, 'BOOKED');
+  assert.equal(calendar.created.length, 1);
+  assert.match(confirmation.response!, /30-minute meeting is booked/i);
+  assert.match(confirmation.response!, /team will reach out soon to confirm the final details/i);
+});
+
+test('a busy availability answer does not start a booking without consent', async () => {
+  const calendar = new FakeCalendar();
+  calendar.events = [{
+    start: '2026-12-02T09:00:00.000Z',
+    end: '2026-12-02T10:00:00.000Z',
+  }];
+  const { service, repository } = setup({ calendar });
+  const result = await send(service, 'Is Wilfred free tomorrow at noon?');
+
+  assert.equal(result.handled, true);
+  assert.equal(repository.get()!.stage, 'AWAITING_BOOKING_CONSENT');
+  assert.match(result.response!, /not available tomorrow at 12pm/i);
+  assert.match(result.response!, /would you like us to check another time/i);
+  assert.equal(calendar.created.length, 0);
+
+  const declined = await send(service, 'No');
+  assert.equal(repository.get()!.stage, 'IDLE');
+  assert.match(declined.response!, /no problem/i);
+  assert.equal(calendar.created.length, 0);
+});
+
+test('books the exact requested time when explicitly authorized if available', async () => {
+  const { service, repository, calendar } = setup();
+  const result = await send(
+    service,
+    'Hi, I want to book a 30 minutes session with you tomorrow at noon. If you are free, schedule the session.',
+  );
+
+  assert.equal(result.handled, true);
+  assert.equal(repository.get()!.stage, 'BOOKED');
+  assert.equal(repository.get()!.booking.status, 'booked');
+  assert.equal(calendar.created.length, 1);
+  assert.equal(calendar.created[0]?.summary, 'Session: Session');
+  assert.equal(calendar.created[0]?.start?.dateTime, '2026-12-02T09:00:00.000Z');
+  assert.equal(calendar.listCalls.length, 2);
+  assert.match(result.response!, /booked your 30-minute session/i);
+});
+
+test('does not auto-book a conditionally authorized time that is no longer available', async () => {
+  const calendar = new FakeCalendar();
+  calendar.events = [{
+    start: '2026-12-02T09:00:00.000Z',
+    end: '2026-12-02T10:00:00.000Z',
+  }];
+  const { service, repository } = setup({ calendar });
+  const result = await send(
+    service,
+    'I want to book a 30 minutes session tomorrow at noon. If you are free, schedule it.',
+  );
+
+  assert.equal(result.handled, true);
+  assert.equal(repository.get()!.stage, 'AWAITING_TIME_SELECTION');
+  assert.equal(calendar.created.length, 0);
+  assert.match(result.response!, /couldn't find a conflict-free/i);
+});
+
 test('duration extraction normalizes supported minute and quarter-hour expressions', () => {
   for (const phrase of [
     '15minutes',

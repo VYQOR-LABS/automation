@@ -18,9 +18,14 @@ import { WhatsAppService } from './modules/whatsapp/whatsapp.service.js';
 import { BookingConversationService } from './modules/whatsapp/booking-conversation.service.js';
 import { PostgresBookingConversationRepository } from './modules/whatsapp/booking-conversation.repository.js';
 import { getOrCreateWhatsAppOwnerUserId } from './modules/whatsapp/whatsapp-owner.service.js';
+import {
+  composeReply,
+  type ComposeReplySummary,
+} from './modules/whatsapp/compose-reply.js';
 import { registerAppTools } from './app/register-tools.js';
 import { createHttpServer } from './app/server.js';
 import { ExecutionTraceService } from './modules/observability/execution-trace.service.js';
+import { ConversationMemoryService } from './modules/conversation/conversation-memory.service.js';
 import {
   registerAiAndApprovalRoutes,
   registerDashboardRoutes,
@@ -75,6 +80,7 @@ export async function buildApp(
     ownerUserIdResolver?: () => Promise<string>;
     userTimeZoneResolver?: (userId: string) => Promise<string | undefined>;
     bookingConversationService?: Pick<BookingConversationService, 'handleMessage'>;
+    conversationMemoryService?: Pick<ConversationMemoryService, 'prepareTurn' | 'saveTurn' | 'clear'>;
   } = {},
 ) {
   const app = await createHttpServer();
@@ -104,6 +110,31 @@ export async function buildApp(
   };
   const memoryService = new MemoryService();
   const aiProvider = createAiProvider();
+  const resolveOwnerName = async (userId: string) => {
+    const [owner] = await db.select({
+      displayName: users.displayName,
+      fullName: users.fullName,
+    })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    const firstName = [owner?.displayName, owner?.fullName]
+      .map((name) => name?.trim().split(/\s+/)[0])
+      .find((name) => name && name.toLowerCase() !== 'whatsapp');
+    return firstName ?? 'Wilfred';
+  };
+  const composeBookingReply = async (input: {
+    customerMessage: string;
+    summary: ComposeReplySummary;
+  }) => {
+    const userId = await requireAppOwnerUserId();
+    return composeReply({
+      provider: aiProvider,
+      userId,
+      ownerName: await resolveOwnerName(userId),
+      ...input,
+    });
+  };
   const approvalService = new ApprovalService(
     config.features.approvalsEnabled,
     config.approvalTtlMs,
@@ -116,11 +147,14 @@ export async function buildApp(
   const toolRegistry = registerAppTools(calendarService, gmailService);
 
   const messagingService = new MessagingService();
+  const conversationMemoryService =
+    dependencies.conversationMemoryService ?? new ConversationMemoryService();
   const bookingConversationService = dependencies.bookingConversationService ??
     new BookingConversationService({
       repository: new PostgresBookingConversationRepository(),
       calendar: calendarService,
       approval: approvalService,
+      composeReply: composeBookingReply,
       resolveUserTimeZone: dependencies.userTimeZoneResolver ?? (async (userId) => {
         const [user] = await db.select({ timeZone: users.timezone })
           .from(users)
@@ -142,6 +176,7 @@ export async function buildApp(
         .limit(1);
       return user?.timeZone ?? undefined;
     }),
+    resolveOwnerName,
     whatsappService,
     executionTrace,
   });
@@ -209,6 +244,7 @@ export async function buildApp(
     toolRegistry,
     validationErrorResponse,
     executionTrace,
+    conversationMemoryService,
   };
   const registerApiRoutes = async (api: FastifyInstance) => {
     await registerSystemRoutes(api, routeContext);
@@ -231,6 +267,12 @@ export async function buildApp(
   });
   app.get('/dashboard.js', async (_request, reply) => {
     const javascript = await readFile(resolve(process.cwd(), 'dist', 'dashboard', 'dashboard.js'));
+    return reply.type('application/javascript; charset=utf-8').send(javascript);
+  });
+  app.get('/execution-diagnostics.js', async (_request, reply) => {
+    const javascript = await readFile(
+      resolve(process.cwd(), 'dist', 'dashboard', 'execution-diagnostics.js'),
+    );
     return reply.type('application/javascript; charset=utf-8').send(javascript);
   });
   app.get('/', async (_request, reply) => {

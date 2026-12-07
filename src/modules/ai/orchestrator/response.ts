@@ -13,9 +13,22 @@ import {
 import { elapsedMs } from './utils.js';
 import type { ExecutionTraceService } from '../../observability/execution-trace.service.js';
 import { IntelligenceService } from '../../intelligence/intelligence.service.js';
+import {
+  getCalendarLookupTimeRange,
+  resolveWeekdayCalendarDate,
+  type CalendarLookupPeriod,
+} from '../../google/calendar/time-range.js';
+import { generateReplyWithRetry } from '../provider/retry.js';
+import {
+  appendAiDisclosureFooter,
+  composeReply,
+  type ComposeReplySummary,
+} from '../../whatsapp/compose-reply.js';
+import type { ConversationBookingState } from '../../conversation/types.js';
 
 type ResponseDependencies = {
   aiProvider: AiProvider;
+  resolveOwnerName?: (userId: string) => Promise<string | undefined>;
   whatsappService?: { sendTextMessage(to: string, text: string): Promise<unknown> };
   executionTrace?: ExecutionTraceService;
 };
@@ -42,6 +55,470 @@ type CalendarFallbackEvent = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+function formatReplyTime(date: string, time: string, timeZone: string) {
+  const parsedDate = new Date(`${date}T00:00:00.000Z`);
+  const [hour, minute] = time.split(':').map(Number);
+  if (!Number.isFinite(parsedDate.getTime()) || !Number.isInteger(hour) || !Number.isInteger(minute)) {
+    return undefined;
+  }
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  const weekday = new Intl.DateTimeFormat('en-US', {
+    weekday: 'long',
+    timeZone: 'UTC',
+  }).format(parsedDate);
+  const dateLabel = date === today
+    ? 'today'
+    : date === (() => {
+        const tomorrow = new Date(`${today}T00:00:00.000Z`);
+        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+        return tomorrow.toISOString().slice(0, 10);
+      })()
+      ? 'tomorrow'
+      : weekday;
+  const localTime = new Date(Date.UTC(2020, 0, 1, hour!, minute!));
+  const timeLabel = new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'UTC',
+  }).format(localTime);
+  return `${dateLabel} at ${timeLabel.replace(':00', '')}`;
+}
+
+export function createComposeReplySummary(
+  message: string,
+  providerResults: AiProviderInput['toolResults'],
+  bookingState?: ConversationBookingState,
+  now = new Date(),
+): ComposeReplySummary {
+  const intelligence = new IntelligenceService().understand(message);
+  const schedulingResult = providerResults?.find((result) =>
+    result.tool === 'calendar_scheduling_lookup' && result.success);
+  const data = isRecord(schedulingResult?.data) ? schedulingResult.data : {};
+  const query = isRecord(data.query) ? data.query : {};
+  const retrieval = isRecord(data.retrieval) ? data.retrieval : {};
+  const calendarResult = providerResults?.find((result) =>
+    result.tool === 'calendar_lookup' && result.success);
+  const calendarData = isRecord(calendarResult?.data) ? calendarResult.data : {};
+  const calendarQuery = isRecord(calendarData.query) ? calendarData.query : {};
+  const calendarTimeZone = typeof calendarQuery.timeZone === 'string'
+    ? calendarQuery.timeZone
+    : undefined;
+  const timeZone = typeof query.timeZone === 'string'
+    ? query.timeZone
+    : calendarTimeZone ?? config.appTimeZone;
+  const candidateSlots = Array.isArray(data.candidateSlots)
+    ? data.candidateSlots.filter(isRecord)
+    : [];
+  const alternatives = candidateSlots.flatMap((slot) => {
+    if (typeof slot.date !== 'string' || typeof slot.time !== 'string') return [];
+    const formatted = formatReplyTime(slot.date, slot.time, timeZone);
+    return formatted ? [formatted] : [];
+  }).slice(0, 2);
+  const requestedDate = typeof query.date === 'string' ? query.date : undefined;
+  const requestedTime = typeof query.preferredTime === 'string'
+    ? query.preferredTime
+    : bookingState?.time ?? intelligence.booking?.preferredTime;
+  const resolvedWeekdayDate = resolveWeekdayCalendarDate(message, timeZone, now);
+  let resolvedDate = resolvedWeekdayDate ?? bookingState?.date ?? requestedDate;
+  const calendarEvents = Array.isArray(calendarData.events)
+    ? calendarData.events.filter(isRecord)
+    : [];
+  const hasCalendarEvents = Array.isArray(calendarData.events);
+  const resolvedCalendarTimeZone = calendarTimeZone ?? timeZone;
+  if (!resolvedDate) {
+    resolvedDate = findRequestedWeekdayInRange(message, calendarQuery, resolvedCalendarTimeZone, now);
+  }
+  const schedulingLookupCompleted = retrieval.availabilityStatus === 'completed';
+  const availabilityEvents = Array.isArray(data.availabilityEvents)
+    ? data.availabilityEvents.filter(isRecord)
+    : undefined;
+  const schedulingBounds = getCalendarQueryDateBounds(query, timeZone, now);
+  const schedulingIsFree = schedulingLookupCompleted && availabilityEvents && schedulingBounds
+    ? resolvedDate
+      ? resolvedDate >= schedulingBounds.startDate && resolvedDate <= schedulingBounds.endDate
+        ? requestedTime
+          ? !availabilityEvents.some((event) => eventOverlapsRequestedTime(
+              event,
+              resolvedDate,
+              requestedTime,
+              bookingState?.durationMinutes ?? 1,
+              timeZone,
+            ))
+          : !availabilityEvents.some((event) => eventOccursOnDate(event, resolvedDate, timeZone))
+        : undefined
+      : availabilityEvents.length === 0
+    : undefined;
+  const calendarBounds = getCalendarQueryDateBounds(calendarQuery, resolvedCalendarTimeZone, now);
+  const calendarCoversRequestedDate = calendarResult?.success === true &&
+    hasCalendarEvents &&
+    calendarBounds &&
+    (!resolvedDate || (resolvedDate >= calendarBounds.startDate && resolvedDate <= calendarBounds.endDate));
+  const calendarIsFree = calendarCoversRequestedDate
+    ? resolvedDate
+      ? requestedTime
+        ? !calendarEvents.some((event) => eventOverlapsRequestedTime(
+            event,
+            resolvedDate,
+            requestedTime,
+            bookingState?.durationMinutes ?? 1,
+            resolvedCalendarTimeZone,
+          ))
+        : !calendarEvents.some((event) => eventOccursOnDate(event, resolvedDate, resolvedCalendarTimeZone))
+      : calendarEvents.length === 0
+    : undefined;
+  let availabilityAlternatives = alternatives;
+  const availabilityIsBusy = schedulingIsFree === false || calendarIsFree === false;
+  if (availabilityIsBusy && resolvedDate && requestedTime && availabilityAlternatives.length === 0) {
+    const busyEvents = [
+      ...(availabilityEvents ?? []),
+      ...calendarEvents,
+    ];
+    availabilityAlternatives = calculateNearestFreeTimes(
+      resolvedDate,
+      requestedTime,
+      busyEvents,
+      bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+      timeZone,
+    );
+  }
+  if (availabilityIsBusy && resolvedDate && busyEventsContainAllDay(
+    [...(availabilityEvents ?? []), ...calendarEvents],
+    resolvedDate,
+  )) {
+    const nextDate = new Date(`${resolvedDate}T12:00:00.000Z`);
+    nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+    const nextDateString = nextDate.toISOString().slice(0, 10);
+    const nextAlternatives = calculateNearestFreeTimes(
+      nextDateString,
+      '09:00',
+      [...(availabilityEvents ?? []), ...calendarEvents],
+      bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+      timeZone,
+    );
+    availabilityAlternatives = nextAlternatives;
+  }
+  const weekdayLabel = getRequestedWeekdayLabel(message);
+  const absoluteWeekdayDate = resolvedWeekdayDate
+    ? new Intl.DateTimeFormat('en-GB', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        timeZone: 'UTC',
+      }).format(new Date(`${resolvedWeekdayDate}T12:00:00.000Z`))
+    : undefined;
+  const formattedRequestedClock = resolvedDate && requestedTime
+    ? formatReplyTime(resolvedDate, requestedTime, timeZone)?.split(' at ').at(-1)
+    : undefined;
+  const relativeRequestedTime = absoluteWeekdayDate
+    ? `${absoluteWeekdayDate}${formattedRequestedClock ? ` at ${formattedRequestedClock}` : ''}`
+    : resolvedDate && requestedTime
+    ? formatReplyTime(resolvedDate, requestedTime, timeZone)
+    : weekdayLabel
+      ? weekdayLabel
+      : undefined;
+  const requestedWindow = getRequestedWindowLabel(message);
+  const availabilityIntent = [
+    'calendar_availability',
+    'availability_booking',
+    'calendar_scheduling',
+  ].includes(intelligence.intent);
+  const schedulingLookupAttempted = providerResults?.some((result) =>
+    result.tool === 'calendar_scheduling_lookup') ?? false;
+  const calendarLookupAttempted = providerResults?.some((result) =>
+    result.tool === 'calendar_lookup') ?? false;
+
+  return {
+    intent: intelligence.intent,
+    requestedTime: relativeRequestedTime ?? intelligence.timeExpressions[0] ??
+      (requestedDate && requestedTime ? `${requestedDate} ${requestedTime}` : requestedWindow),
+    isFree: availabilityIntent ? schedulingIsFree ?? calendarIsFree ?? null : null,
+    alternatives: availabilityAlternatives,
+    resolvedDate,
+    timeZone: resolvedCalendarTimeZone,
+    searchWindow: resolvedDate
+      ? resolvedDate
+      : typeof calendarQuery.startDate === 'string'
+        ? `${calendarQuery.startDate}${typeof calendarQuery.endDate === 'string' ? ` to ${calendarQuery.endDate}` : ''}`
+        : typeof calendarQuery.period === 'string'
+          ? calendarQuery.period
+          : requestedWindow ?? null,
+    eventCount: calendarEvents.length + (availabilityEvents?.length ?? 0),
+    suggestedTimes: availabilityAlternatives,
+    lookupStatus: schedulingLookupAttempted
+      ? schedulingLookupCompleted ? 'completed' : 'unknown'
+      : calendarLookupAttempted && calendarResult?.success === true &&
+          Boolean(calendarCoversRequestedDate)
+        ? 'completed'
+        : 'unknown',
+    bookingStatus: bookingState?.status ?? 'not_booked',
+    ...(bookingState?.durationMinutes
+      ? { durationMinutes: bookingState.durationMinutes }
+      : {}),
+  };
+}
+
+function getRequestedWeekdayLabel(message: string): string | null {
+  const match = message.match(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/i);
+  if (!match) return null;
+  const weekday = match[1]!.charAt(0).toUpperCase() + match[1]!.slice(1).toLowerCase();
+  return /\bnext week\b/i.test(message)
+    ? `next ${weekday}`
+    : /\bthis week\b/i.test(message)
+      ? `this ${weekday}`
+      : `on ${weekday}`;
+}
+
+function getRequestedWindowLabel(message: string) {
+  const match = /\b(next week|this week|last week|tomorrow|today|this weekend|next month|this month)\b/i.exec(message);
+  return match?.[1]?.toLowerCase();
+}
+
+function findRequestedWeekdayInRange(
+  message: string,
+  query: Record<string, unknown>,
+  timeZone: string,
+  now = new Date(),
+): string | undefined {
+  const match = message.match(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/i);
+  if (!match) return undefined;
+  const bounds = getCalendarQueryDateBounds(query, timeZone, now);
+  if (!bounds) return undefined;
+  const target = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+    .indexOf(match[1]!.charAt(0).toUpperCase() + match[1]!.slice(1).toLowerCase());
+  if (target < 0) return undefined;
+  const cursor = new Date(`${bounds.startDate}T12:00:00.000Z`);
+  const end = new Date(`${bounds.endDate}T12:00:00.000Z`);
+  while (cursor <= end) {
+    const date = cursor.toISOString().slice(0, 10);
+    const weekday = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', timeZoneName: undefined })
+      .format(new Date(`${date}T12:00:00.000Z`));
+    if (['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][target] === weekday) return date;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return undefined;
+}
+
+function getCalendarQueryDateBounds(
+  query: Record<string, unknown>,
+  timeZone: string,
+  now = new Date(),
+): { startDate: string; endDate: string } | undefined {
+  const requestedDate = typeof query.date === 'string' ? query.date : undefined;
+  if (requestedDate) return { startDate: requestedDate, endDate: requestedDate };
+  const startDate = typeof query.startDate === 'string'
+    ? query.startDate
+    : typeof query.availabilityStartDate === 'string'
+      ? query.availabilityStartDate
+      : undefined;
+  const endDate = typeof query.endDate === 'string'
+    ? query.endDate
+    : typeof query.availabilityEndDate === 'string'
+      ? query.availabilityEndDate
+      : undefined;
+  if (startDate) return { startDate, endDate: endDate ?? startDate };
+
+  const supportedPeriods: CalendarLookupPeriod[] = [
+    'yesterday', 'today', 'this_morning', 'this_afternoon', 'tonight',
+    'tomorrow', 'this_week', 'this_weekend', 'next_week', 'last_week',
+    'this_month', 'last_month', 'next_month',
+  ];
+  const period = typeof query.period === 'string'
+    ? query.period
+    : typeof query.availabilityPeriod === 'string'
+      ? query.availabilityPeriod
+      : undefined;
+  if (!period || !supportedPeriods.includes(period as CalendarLookupPeriod)) {
+    return undefined;
+  }
+  const range = getCalendarLookupTimeRange({
+    period: period as CalendarLookupPeriod,
+    timeZone,
+    now,
+  });
+  if (!range.timeMin || !range.timeMax) return undefined;
+  const dateInTimeZone = (value: string) => new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(value));
+  return {
+    startDate: dateInTimeZone(range.timeMin),
+    endDate: dateInTimeZone(new Date(Date.parse(range.timeMax) - 1).toISOString()),
+  };
+}
+
+function eventOccursOnDate(
+  event: Record<string, unknown>,
+  date: string,
+  timeZone: string,
+): boolean {
+  if (event.status === 'cancelled' || event.transparency === 'transparent') return false;
+  const start = isRecord(event.start) ? event.start : {};
+  const end = isRecord(event.end) ? event.end : {};
+  const startValue = typeof event.start === 'string'
+    ? event.start
+    : typeof start.date === 'string'
+      ? start.date
+      : typeof start.dateTime === 'string'
+        ? start.dateTime
+        : typeof event.startDate === 'string'
+          ? event.startDate
+          : undefined;
+  const endValue = typeof event.end === 'string'
+    ? event.end
+    : typeof end.date === 'string'
+      ? end.date
+      : typeof end.dateTime === 'string'
+        ? end.dateTime
+        : typeof event.endDate === 'string'
+          ? event.endDate
+          : undefined;
+  if (!startValue) return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(startValue)) {
+    return date >= startValue &&
+      (endValue && /^\d{4}-\d{2}-\d{2}$/.test(endValue) ? date < endValue : date === startValue);
+  }
+  const eventStart = Date.parse(startValue);
+  if (!Number.isFinite(eventStart)) return false;
+  const eventEnd = endValue ? Date.parse(endValue) : Number.NaN;
+  const nextDate = new Date(`${date}T00:00:00.000Z`);
+  nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+  const dayStart = zonedDateTime(date, '00:00', timeZone);
+  const dayEnd = zonedDateTime(nextDate.toISOString().slice(0, 10), '00:00', timeZone);
+  return Number.isFinite(eventEnd)
+    ? eventStart < dayEnd && eventEnd > dayStart
+    : new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(eventStart)) === date;
+}
+
+function zonedDateTime(date: string, time: string, timeZone: string) {
+  const [year, month, day] = date.split('-').map(Number);
+  const [hour, minute] = time.split(':').map(Number);
+  const target = Date.UTC(year!, month! - 1, day!, hour!, minute!);
+  let timestamp = target;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(timestamp)).map(({ type, value }) => [type, value]));
+    const represented = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+    );
+    timestamp += target - represented;
+  }
+  return timestamp;
+}
+
+function eventOverlapsRequestedTime(
+  event: Record<string, unknown>,
+  date: string,
+  time: string,
+  durationMinutes: number,
+  timeZone: string,
+) {
+  if (event.status === 'cancelled' || event.transparency === 'transparent') return false;
+  if (typeof event.start !== 'string' || typeof event.end !== 'string') return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(event.start) && /^\d{4}-\d{2}-\d{2}$/.test(event.end)) {
+    return event.start <= date && date < event.end;
+  }
+  const eventStart = Date.parse(event.start);
+  const eventEnd = Date.parse(event.end);
+  if (!Number.isFinite(eventStart) || !Number.isFinite(eventEnd) || eventEnd <= eventStart) {
+    return false;
+  }
+  const requestedStart = zonedDateTime(date, time, timeZone);
+  const requestedEnd = requestedStart + durationMinutes * 60_000;
+  return requestedStart < eventEnd && requestedEnd > eventStart;
+}
+
+function busyEventsContainAllDay(events: Record<string, unknown>[], date: string) {
+  return events.some((event) => {
+    if (event.status === 'cancelled' || event.transparency === 'transparent') return false;
+    const start = isRecord(event.start) ? event.start : {};
+    const end = isRecord(event.end) ? event.end : {};
+    const startValue = typeof event.start === 'string'
+      ? event.start
+      : typeof start.date === 'string'
+        ? start.date
+        : typeof start.dateTime === 'string'
+          ? start.dateTime
+          : undefined;
+    const endValue = typeof event.end === 'string'
+      ? event.end
+      : typeof end.date === 'string'
+        ? end.date
+        : typeof end.dateTime === 'string'
+          ? end.dateTime
+          : undefined;
+    if (typeof startValue === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(startValue)) {
+      return date >= startValue && (!endValue || date < endValue);
+    }
+    return false;
+  });
+}
+
+function calculateNearestFreeTimes(
+  date: string,
+  preferredTime: string,
+  events: Record<string, unknown>[],
+  durationMinutes: number,
+  timeZone: string,
+) {
+  const [preferredHour, preferredMinute] = preferredTime.split(':').map(Number);
+  const preferredMinutes = Number.isFinite(preferredHour) && Number.isFinite(preferredMinute)
+    ? preferredHour! * 60 + preferredMinute!
+    : 540;
+  const businessStart = (() => {
+    const [hour, minute] = config.businessHours.start.split(':').map(Number);
+    return hour! * 60 + minute!;
+  })();
+  const businessEnd = (() => {
+    const [hour, minute] = config.businessHours.end.split(':').map(Number);
+    return hour! * 60 + minute!;
+  })();
+  const candidates: Array<{ minute: number; distance: number }> = [];
+  for (let minute = businessStart; minute + durationMinutes <= businessEnd; minute += 30) {
+    const time = `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+    const busy = events.some((event) => eventOverlapsRequestedTime(
+      event,
+      date,
+      time,
+      durationMinutes,
+      timeZone,
+    ));
+    if (!busy) candidates.push({ minute, distance: Math.abs(minute - preferredMinutes) });
+  }
+  return candidates
+    .sort((left, right) => left.distance - right.distance || left.minute - right.minute)
+    .slice(0, 2)
+    .map(({ minute }) => formatReplyTime(
+      date,
+      `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`,
+      timeZone,
+    ))
+    .filter((value): value is string => Boolean(value));
 }
 
 function formatCalendarDate(value: unknown, timeZone: string, allDay: boolean) {
@@ -146,6 +623,22 @@ function createDeterministicToolResponse(
   message: string,
   analysis: ReturnType<typeof createContextualAnalysis>,
 ) {
+  if (states.some(({ tool, status }) =>
+    tool === 'memory_search' && status === 'success_empty')) {
+    return "I couldn't find anything relevant in your saved context.";
+  }
+  const invalidArgumentState = results.length === 1 && states.length === 1
+    ? states.find(({ status }) => status === 'invalid_arguments')
+    : undefined;
+  if (invalidArgumentState) {
+    const source = invalidArgumentState.tool === 'gmail_search'
+      ? 'Gmail search'
+      : invalidArgumentState.tool === 'calendar_lookup'
+        ? 'Calendar lookup'
+        : invalidArgumentState.tool.replaceAll('_', ' ');
+    return `I couldn't complete the ${source} because its arguments failed validation.`;
+  }
+
   if (
     results.length > 1 &&
     results.every((result) => isRecord(result) && result.success === false) &&
@@ -311,6 +804,7 @@ function validateSynthesisResponse(
   response: string,
   originalQuestion: string,
   analysis: ReturnType<typeof createContextualAnalysis>,
+  executionStates: ToolExecutionState[],
 ) {
   const nonEmpty = response.trim().length > 0;
   const citationRequested = /\b(?:cite|citation|citations)\b/i.test(originalQuestion);
@@ -338,19 +832,63 @@ function validateSynthesisResponse(
     : [];
   const crossSourceRequest = analysis.retrievalScope.some(({ tool }) => tool === 'gmail_search') &&
     analysis.retrievalScope.some(({ tool }) => tool === 'calendar_lookup');
+  const completeProjectNoData = analysis.projectStatusRequest &&
+    analysis.findings.length === 0 &&
+    analysis.retrievalScope.length >= 2 &&
+    analysis.retrievalScope.every(({ status }) =>
+      status === 'success' || status === 'success_empty') &&
+    !analysis.completeness.partial;
+  const projectStatusFollowUpIncluded = !analysis.projectStatusRequest ||
+    /\b(?:team|we)\b.{0,80}\b(?:reach out|get back to you|follow up)\b/i.test(response);
   const crossSourceConclusionSupported = !crossSourceRequest ||
     (analysis.relationships.length > 0
       ? analysis.relationships.some(({ emailSubject, calendarEventSubject }) =>
           response.toLowerCase().includes(emailSubject.toLowerCase()) &&
           response.toLowerCase().includes(calendarEventSubject.toLowerCase()) &&
           /\b(?:because|evidence|match|related|connection|linked|connected)\b/i.test(response))
-      : /\b(?:no clear (?:email[- ]calendar )?connection|could(?: not|n't) (?:complete|establish|determine|find)|unable to (?:establish|confirm|find|determine)|no matching (?:event|email)|not enough evidence)\b/i.test(response));
+      : completeProjectNoData &&
+          /\bcan't help\b/i.test(response) &&
+          /\bno relevant emails?\b/i.test(response) &&
+          /\bno calendar events?\b/i.test(response)
+        ? true
+        : analysis.projectStatusRequest && analysis.findings.length > 0
+          ? true
+          : /\b(?:no (?:clear|reliable|confirmed) (?:email[- ]calendar )?(?:connection|link|relationship)|no clear (?:email[- ]calendar )?connection|could(?: not|n't) (?:complete|establish|determine|find)|unable to (?:establish|confirm|find|determine)|no matching (?:event|email)|not enough evidence)\b/i.test(response));
   const schedulingData = analysis.scheduling;
   const schedulingConclusionSupported = !schedulingData ||
     isSchedulingConclusionSupported(response, schedulingData);
+  const gmailScope = analysis.retrievalScope.find(({ tool }) => tool === 'gmail_search');
+  const meetingEmailWorkflow = analysis.intent === 'calendar_scheduling' && Boolean(gmailScope);
+  const plausibleCustomers = [...new Set(emailFindings
+    .filter(({ meetingRequest }) => meetingRequest)
+    .map(({ sender }) => sender)
+    .filter((sender): sender is string => Boolean(sender)))];
+  const gmailFailureDisclosed =
+    /\b(?:gmail|email).{0,80}\b(?:fail|could(?: not|n't)|unable|reconnect|permission)\b/i.test(response) ||
+    /\b(?:failed|could(?: not|n't)|unable to|can't|cannot|permission).{0,80}\b(?:gmail|email)\b/i.test(response);
+  const gmailEmptyDisclosed =
+    /\b(?:gmail|email).{0,100}\b(?:could(?: not|n't)|unable|no|not find|wasn't found|was not found)\b.{0,80}\b(?:request|email|meeting|match|customer|g[ -]?mail)?\b/i.test(response) ||
+    /\b(?:could(?: not|n't)|unable|no|not find|wasn't found|was not found).{0,100}\b(?:request|email|meeting|match|customer).{0,80}\b(?:gmail|email)\b/i.test(response);
+  const meetingEmailOutcomeSupported = !meetingEmailWorkflow ||
+    (gmailScope && ['failed', 'authentication_required', 'unauthorized', 'invalid_arguments']
+      .includes(gmailScope.status)
+      ? gmailFailureDisclosed
+      : gmailScope && ['success_empty', 'success'].includes(gmailScope.status) &&
+          emailFindings.length === 0
+        ? gmailEmptyDisclosed
+        : plausibleCustomers.length > 1
+          ? /\b(?:which|who|clarify|identify).{0,100}\b(?:email|customer|sender|correspondence)\b/i.test(response)
+          : true);
+  const retrievalOutcomesSupported = areRetrievalOutcomesDisclosed(
+    response,
+    analysis,
+    executionStates,
+  );
   return {
     valid: nonEmpty && uncitedSubjects.length === 0 && uncitedDates.length === 0 &&
-      crossSourceConclusionSupported && schedulingConclusionSupported,
+      crossSourceConclusionSupported && schedulingConclusionSupported &&
+      meetingEmailOutcomeSupported && retrievalOutcomesSupported &&
+      projectStatusFollowUpIncluded,
     checks: {
       nonEmpty,
       originalQuestionPreserved: true,
@@ -361,8 +899,86 @@ function validateSynthesisResponse(
       uncitedDates,
       crossSourceConclusionSupported,
       schedulingConclusionSupported,
+      meetingEmailOutcomeSupported,
+      retrievalOutcomesSupported,
+      projectStatusFollowUpIncluded,
+      plausibleCustomerCount: plausibleCustomers.length,
     },
   };
+}
+
+function summarizeValidationChecks(checks: Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(checks).flatMap(([key, value]) => {
+    if (typeof value === 'boolean' || typeof value === 'number') {
+      return [[key, value]];
+    }
+    if (Array.isArray(value)) {
+      return [[`${key}Count`, value.length]];
+    }
+    return [];
+  }));
+}
+
+function areRetrievalOutcomesDisclosed(
+  response: string,
+  analysis: ReturnType<typeof createContextualAnalysis>,
+  states: ToolExecutionState[],
+) {
+  const projectEvidenceAvailable =
+    analysis.projectStatusRequest && analysis.findings.length > 0;
+  const sourceOutcomesSupported = analysis.retrievalScope.every((scope) => {
+    if (scope.status === 'authentication_required') {
+      return /\b(?:reconnect|connection needs attention)\b/i.test(response);
+    }
+    if (scope.status === 'unauthorized') {
+      return /\b(?:permission|access needed)\b/i.test(response);
+    }
+    if (scope.status === 'failed' || scope.status === 'invalid_arguments') {
+      const sourceMentioned = scope.tool === 'calendar_lookup'
+        ? /\bcalendar\b/i.test(response)
+        : scope.tool === 'gmail_search'
+          ? /\b(?:gmail|email)\b/i.test(response)
+          : response.toLowerCase().includes(scope.tool.replaceAll('_', ' '));
+      return sourceMentioned &&
+        /\b(?:could(?: not|n't)|unable to|failed|incomplete|try again|invalid)\b/i.test(response);
+    }
+    if (scope.status === 'partial' && scope.retrievedCount === 0) {
+      return /\b(?:partial|could(?: not|n't) complete|unable to complete|not confirm)\b/i.test(response) &&
+        !/\bno matching (?:emails?|messages?|events?)\b/i.test(response);
+    }
+    if (scope.status === 'success_empty') {
+      if (projectEvidenceAvailable) return true;
+      if (scope.tool === 'gmail_search') {
+        return /\b(?:no matching|no relevant|could(?: not|n't) find|no emails?|no messages?)\b/i.test(response);
+      }
+      if (scope.tool === 'calendar_lookup') {
+        return /\b(?:no (?:calendar )?events?|could(?: not|n't) find (?:any )?(?:calendar )?events?|nothing scheduled|available|free)\b/i
+          .test(response);
+      }
+    }
+    return true;
+  });
+  const emptyMemoryDisclosed = !states.some(({ tool, status }) =>
+    tool === 'memory_search' && status === 'success_empty') ||
+    /\b(?:no saved context|no relevant (?:saved )?(?:context|memory)|could(?: not|n't) find anything relevant)\b/i
+      .test(response);
+  const accessClaimSupported = !containsUnsupportedAccessClaim(response) ||
+    states.some(({ status }) =>
+      status === 'authentication_required' || status === 'unauthorized' || status === 'failed');
+  const deniesPartialEmpty = analysis.retrievalScope.some(({ status, retrievedCount }) =>
+    status === 'partial' && retrievedCount === 0) &&
+    /\bno matching (?:emails?|messages?|events?)\b/i.test(response);
+  return sourceOutcomesSupported && emptyMemoryDisclosed && accessClaimSupported &&
+    !deniesPartialEmpty;
+}
+
+class SynthesisResponseValidationError extends Error {
+  readonly code = 'SYNTHESIS_RESPONSE_VALIDATION_FAILED';
+
+  constructor() {
+    super('Neither the generated response nor the grounded fallback passed response validation.');
+    this.name = 'SynthesisResponseValidationError';
+  }
 }
 
 function isSchedulingConclusionSupported(
@@ -444,26 +1060,64 @@ export async function generateSynthesis(
       ? { tool: 'memory_search', status: 'success_empty', resultCount: 0 }
       : { tool: 'memory_search', status: 'success', resultCount: memoryMatches.length });
   }
+  const availabilitySummary = createComposeReplySummary(
+    request.message,
+    providerResults,
+    request.bookingState,
+  );
   const analysis = createContextualAnalysis(request.message, providerResults, executionStates);
   const contextualAnalysis = JSON.stringify(analysis);
+  const crossSourceRequest = analysis.retrievalScope.some(({ tool }) => tool === 'gmail_search') &&
+    analysis.retrievalScope.some(({ tool }) => tool === 'calendar_lookup');
+  const availabilityIntent = [
+    'calendar_availability',
+    'availability_booking',
+    'calendar_scheduling',
+  ].includes(availabilitySummary.intent);
+  const evidenceEvaluationOutcome = executionStates.some(({ status }) =>
+    status === 'failed' || status === 'invalid_arguments' ||
+    status === 'authentication_required' || status === 'unauthorized' || status === 'partial')
+    ? 'incomplete_or_failed'
+    : availabilityIntent && availabilitySummary.lookupStatus === 'completed' &&
+        availabilitySummary.isFree === true
+      ? 'availability_free'
+      : availabilityIntent && availabilitySummary.lookupStatus === 'completed' &&
+          availabilitySummary.isFree === false
+        ? 'availability_busy'
+        : availabilityIntent && availabilitySummary.lookupStatus === 'completed'
+          ? 'availability_unresolved'
+    : analysis.relationships.length > 0
+      ? 'cross_source_match'
+      : crossSourceRequest && analysis.findings.length === 0
+        ? 'no_relevant_evidence'
+        : crossSourceRequest
+          ? 'no_reliable_connection'
+          : analysis.findings.length > 0
+            ? 'source_findings_available'
+            : 'no_relevant_evidence';
   if (executionId) {
     await executionTrace?.record(executionId, {
       stage: 'retrieval_result_analysis',
       status: 'completed',
-      input: { toolResults: rawToolResults ?? (rawToolResult === undefined ? [] : [rawToolResult]) },
-      output: analysis,
-      metadata: {
+      input: { executionStates },
+      output: {
+        evidenceEvaluationOutcome,
         findingCount: analysis.findings.length,
-        originalQuestion: request.message,
+        relationshipCount: analysis.relationships.length,
+        partial: analysis.completeness.partial,
+      },
+      metadata: {
+        toolNames: executionStates.map(({ tool }) => tool),
+        clarificationRequested: false,
       },
     });
     await executionTrace?.record(executionId, {
       stage: 'context_construction',
       status: 'completed',
-      input: { memoryMatches: context, originalQuestion: request.message },
+      input: { memoryMatchCount: context.length, originalMessageLength: request.message.length },
       output: {
-        structuredAnalysis: analysis,
-        toolResults: rawToolResults ?? (rawToolResult === undefined ? [] : [rawToolResult]),
+        selectedTools: executionStates.map(({ tool }) => tool),
+        evidenceEvaluationOutcome,
       },
     });
   }
@@ -482,8 +1136,17 @@ export async function generateSynthesis(
       tool: executionState.tool,
       status: executionState.status,
       ...('resultCount' in executionState ? { resultCount: executionState.resultCount } : {}),
+      ...('failedResultCount' in executionState
+        ? { failedResultCount: executionState.failedResultCount }
+        : {}),
+      ...('errorCode' in executionState && executionState.errorCode
+        ? { errorCode: executionState.errorCode }
+        : {}),
     })),
     analyzedFindingCount: analysis.findings.length,
+    relationshipCount: analysis.relationships.length,
+    evidenceEvaluationOutcome,
+    clarificationRequested: false,
     analysisContextLength: contextualAnalysis.length,
     requestTimestamp: new Date().toISOString(),
   }, 'ai.synthesis.started');
@@ -493,32 +1156,23 @@ export async function generateSynthesis(
       status: 'started',
       input: {
         provider: dependencies.aiProvider.constructor.name,
-        originalQuestion: request.message,
-        structuredAnalysis: analysis,
+        originalMessageLength: request.message.length,
+        evidenceEvaluationOutcome,
       },
     });
   }
+  let responseGenerationPath: string;
+  let fallbackReason: string | undefined;
   let aiResponse: Awaited<ReturnType<AiProvider['generateReply']>> | undefined;
   try {
-    const deterministicResponse = state.memorySearchRequested && memoryMatches.length === 0
-      ? "I couldn't find anything relevant in your saved context."
-      :       createDeterministicToolResponse(
-        toolResultsForResponse,
-        executionStates,
-        request.message,
-        analysis,
-      );
-    if (deterministicResponse) {
-      aiResponse = {
-        provider: 'tool-result',
-        model: 'deterministic-state',
-        content: deterministicResponse,
-      };
-    } else {
-      aiResponse = await dependencies.aiProvider.generateReply({
+    responseGenerationPath = 'model_synthesis';
+    aiResponse = await generateReplyWithRetry(dependencies.aiProvider, {
         flowId,
         userId: request.userId,
         message: request.message,
+        conversationHistory: request.conversationHistory,
+        conversationSummary: request.conversationSummary,
+        bookingState: request.bookingState,
         context,
         contextualAnalysis,
         trace: async (event) => {
@@ -539,26 +1193,36 @@ export async function generateSynthesis(
         ...(toolResult ? { toolResult } : {}),
         ...(toolResults && toolResults.length > 1 ? { toolResults } : {}),
         ...(executionStates.length ? { toolExecutionStates: executionStates } : {}),
-      });
-      if (containsUnsupportedAccessClaim(aiResponse.content) && executionStates.some(({ status }) =>
-        status === 'success' || status === 'partial')) {
-        const groundedFallback = createGroundedDataFallback(
-          toolResultsForResponse,
-          executionStates,
-          memoryMatches,
-          analysis,
-        );
-        if (groundedFallback) {
-          aiResponse = {
-            ...aiResponse,
-            content: groundedFallback,
-          };
-          logger.warn({
-            flowId,
-            userId: request.userId,
-            toolNames: executionStates.map(({ tool }) => tool),
-          }, 'ai.synthesis.unsupported_access_claim_replaced');
-        }
+    }, (attempt, error) => {
+      logger.warn({
+        flowId,
+        userId: request.userId,
+        provider: dependencies.aiProvider.constructor.name,
+        attempt,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      }, 'ai.synthesis.retrying');
+    });
+    if (containsUnsupportedAccessClaim(aiResponse.content) && executionStates.some(({ status }) =>
+      status === 'success' || status === 'partial')) {
+      const groundedFallback = createGroundedDataFallback(
+        toolResultsForResponse,
+        executionStates,
+        memoryMatches,
+        analysis,
+      );
+      if (groundedFallback) {
+        responseGenerationPath = 'grounded_fallback';
+        fallbackReason = 'unsupported_access_claim';
+        aiResponse = {
+          ...aiResponse,
+          content: groundedFallback,
+        };
+        logger.warn({
+          flowId,
+          userId: request.userId,
+          toolNames: executionStates.map(({ tool }) => tool),
+          fallbackReason: 'unsupported_access_claim',
+        }, 'ai.synthesis.unsupported_access_claim_replaced');
       }
     }
   } catch (error) {
@@ -571,39 +1235,34 @@ export async function generateSynthesis(
     }
     timings.synthesisMs = elapsedMs(synthesisStartedAt);
     logger.error({ flowId, userId: request.userId, durationMs: timings.synthesisMs, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'ai.synthesis.failed');
-    const fallbackResponse = createGroundedDataFallback(
+    const groundedFallback = createGroundedDataFallback(
       toolResultsForResponse,
       executionStates,
       memoryMatches,
       analysis,
     );
-    if (fallbackResponse) {
-      aiResponse = {
-        provider: executionStates.some(({ tool }) => tool === 'gmail_search')
-          ? 'gmail-fallback'
-          : executionStates.some(({ tool }) => tool === 'calendar_lookup')
-            ? 'calendar-fallback'
-            : 'tool-fallback',
-        model: 'context-aware-deterministic-summary',
-        content: fallbackResponse,
-      };
-      logger.warn({
-        flowId,
-        userId: request.userId,
-        toolResultCount: rawToolResults?.length ?? (rawToolResult ? 1 : 0),
-        responseLength: fallbackResponse.length,
-      }, 'ai.synthesis.fallback_used');
-    } else {
-      timings.totalMs = elapsedMs(flowStartedAt);
-      logger.error({
-        flowId,
-        userId: request.userId,
-        failedStage: 'synthesis',
-        totalMs: timings.totalMs,
-        timings,
-      }, 'ai.request.failed');
-      throw error;
-    }
+    const fallbackResponse = groundedFallback ??
+      (analysis.retrievalScope.length
+        ? createContextualFallback(analysis)
+        : "I'm here to help. What would you like to know?");
+    responseGenerationPath = 'grounded_fallback';
+    fallbackReason = 'synthesis_failed';
+    aiResponse = {
+      provider: executionStates.some(({ tool }) => tool === 'gmail_search')
+        ? 'gmail-fallback'
+        : executionStates.some(({ tool }) => tool === 'calendar_lookup')
+          ? 'calendar-fallback'
+          : 'tool-fallback',
+      model: 'context-aware-deterministic-summary',
+      content: fallbackResponse,
+    };
+    logger.warn({
+      flowId,
+      userId: request.userId,
+      toolResultCount: rawToolResults?.length ?? (rawToolResult ? 1 : 0),
+      responseLength: fallbackResponse.length,
+      fallbackReason,
+    }, 'ai.synthesis.fallback_used');
   }
   if (!aiResponse) {
     throw new Error('Synthesis completed without a response.');
@@ -612,18 +1271,37 @@ export async function generateSynthesis(
     aiResponse.content,
     request.message,
     analysis,
+    executionStates,
   );
   let responseValidation = initialResponseValidation;
   let responseReplaced = false;
   if (!responseValidation.valid) {
-    const groundedResponse = createContextualFallback(analysis);
+    const groundedResponse = createDeterministicToolResponse(
+      toolResultsForResponse,
+      executionStates,
+      request.message,
+      analysis,
+    ) ?? createContextualFallback(analysis);
     responseValidation = validateSynthesisResponse(
       groundedResponse,
       request.message,
       analysis,
+      executionStates,
     );
     if (!responseValidation.valid) {
-      throw new Error(`The generated response did not pass source and content validation: ${JSON.stringify(responseValidation.checks)}`);
+      if (executionId) {
+        await executionTrace?.record(executionId, {
+          stage: 'response_validation',
+          status: 'failed',
+          error: 'SynthesisResponseValidationError',
+          output: {
+            code: 'SYNTHESIS_RESPONSE_VALIDATION_FAILED',
+            generatedResponseChecks: summarizeValidationChecks(initialResponseValidation.checks),
+            groundedFallbackChecks: summarizeValidationChecks(responseValidation.checks),
+          },
+        });
+      }
+      throw new SynthesisResponseValidationError();
     }
     aiResponse = {
       provider: executionStates.some(({ tool }) => tool === 'gmail_search')
@@ -632,26 +1310,92 @@ export async function generateSynthesis(
       model: 'validated-contextual-fallback',
       content: groundedResponse,
     };
+    responseGenerationPath = 'validated_contextual_fallback';
+    fallbackReason = 'response_validation_failed';
     responseReplaced = true;
     logger.warn({
       flowId,
       userId: request.userId,
+      fallbackReason: 'response_validation_failed',
       validationChecks: initialResponseValidation.checks,
     }, 'ai.synthesis.response_replaced_after_validation');
   }
+  let availabilityFallbackUsed = false;
+  let finalResponseCategory = fallbackReason
+    ? 'fallback'
+    : 'model_synthesis';
+  const isCustomerConversation = Boolean(
+    request.conversationKey || (request.phone && dependencies.whatsappService),
+  );
+  if (isCustomerConversation) {
+    const summary = availabilitySummary;
+    if (executionId) {
+      await executionTrace?.record(executionId, {
+        stage: 'compose_reply',
+        status: 'started',
+        input: { summary },
+      });
+    }
+    const ownerName = await dependencies.resolveOwnerName?.(request.userId) ?? 'Wilfred';
+    logger.info({
+      flowId,
+      resolvedDate: summary.resolvedDate,
+      timeZone: summary.timeZone,
+      searchWindow: summary.searchWindow,
+      eventCount: summary.eventCount,
+      isFree: summary.isFree,
+      suggestedTimes: summary.suggestedTimes,
+    }, 'ai.availability.summary');
+    const composed = await composeReply({
+      provider: dependencies.aiProvider,
+      userId: request.userId,
+      ownerName,
+      customerMessage: request.message,
+      summary,
+      conversationHistory: request.conversationHistory,
+      conversationSummary: request.conversationSummary,
+      bookingState: request.bookingState,
+      onFallbackUsed: () => {
+        availabilityFallbackUsed = true;
+      },
+    });
+    aiResponse = { ...aiResponse, content: composed };
+    responseGenerationPath = 'compose_reply';
+    finalResponseCategory = 'customer_reply';
+    if (executionId) {
+      await executionTrace?.record(executionId, {
+        stage: 'compose_reply',
+        status: 'completed',
+        output: {
+          responseLength: composed.length,
+          summary,
+          fallbackUsed: availabilityFallbackUsed,
+        },
+      });
+    }
+  }
+  aiResponse = {
+    ...aiResponse,
+    content: isCustomerConversation
+      ? appendAiDisclosureFooter(aiResponse.content)
+      : aiResponse.content,
+  };
   timings.synthesisMs = elapsedMs(synthesisStartedAt);
   if (executionId) {
     await executionTrace?.record(executionId, {
       stage: 'response_validation',
       status: 'completed',
-      input: { generatedResponse: aiResponse.content },
+      input: { generatedResponseLength: aiResponse.content.length },
       output: {
         ...responseValidation,
         replaced: responseReplaced,
         initialValidation: initialResponseValidation,
         provider: aiResponse.provider,
         model: aiResponse.model,
-        fallbackUsed: aiResponse.provider.includes('fallback'),
+        fallbackUsed: availabilityFallbackUsed || aiResponse.provider.includes('fallback'),
+        evidenceEvaluationOutcome,
+        clarificationRequested: false,
+        finalResponseCategory,
       },
       metadata: { responseLength: aiResponse.content.length },
     });
@@ -662,12 +1406,43 @@ export async function generateSynthesis(
       output: {
         provider: aiResponse.provider,
         model: aiResponse.model,
-        response: aiResponse.content,
-        fallbackUsed: aiResponse.provider.includes('fallback'),
+        fallbackUsed: availabilityFallbackUsed || aiResponse.provider.includes('fallback'),
+      },
+    });
+    await executionTrace?.record(executionId, {
+      stage: 'response_generation',
+      status: 'completed',
+      output: {
+        path: responseGenerationPath,
+        provider: aiResponse.provider,
+        model: aiResponse.model,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        evidenceEvaluationOutcome,
+        clarificationRequested: false,
+        finalResponseCategory,
+      },
+      metadata: {
+        executionId,
+        flowId,
+        toolNames: executionStates.map(({ tool }) => tool),
+        fallbackUsed: availabilityFallbackUsed || Boolean(fallbackReason),
+        evidenceEvaluationOutcome,
+        clarificationRequested: false,
+        finalResponseCategory,
       },
     });
   }
-  logger.info({ flowId, userId: request.userId, provider: aiResponse.provider, model: aiResponse.model, durationMs: timings.synthesisMs, responseLength: aiResponse.content.length, succeeded: true, fallback: aiResponse.provider === 'calendar-fallback' }, 'ai.synthesis.completed');
+  logger.info({ flowId, userId: request.userId, provider: aiResponse.provider, model: aiResponse.model, durationMs: timings.synthesisMs, responseLength: aiResponse.content.length, succeeded: true, fallback: availabilityFallbackUsed || Boolean(fallbackReason) }, 'ai.synthesis.completed');
+  logger.info({
+    flowId,
+    userId: request.userId,
+    executionId,
+    path: responseGenerationPath,
+    evidenceEvaluationOutcome,
+    clarificationRequested: false,
+    finalResponseCategory,
+    ...(fallbackReason ? { fallbackReason } : {}),
+  }, 'ai.response_generation.completed');
 
   let deliveryStatus: 'not_requested' | 'accepted' | 'failed' = 'not_requested';
   let deliveryMessageId: string | undefined;
@@ -691,12 +1466,19 @@ export async function generateSynthesis(
   const executedTools = toolResults?.map((result) => result.tool) ?? (toolResult ? [toolResult.tool] : []);
   logger.info({ flowId, userId: request.userId, provider: aiResponse.provider, model: aiResponse.model, toolsExecuted: executedTools, toolsExecutedCount: executedTools.length, totalMs: timings.totalMs, timings, finalResponseLength: aiResponse.content.length, deliveryStatus, deliveryMessageId, workflowStatus: deliveryStatus === 'failed' ? 'failed' : 'succeeded' }, 'ai.request.completed');
 
+  const normalizedPrimaryRaw = toolResult?.success === false
+    ? (typeof toolResult.error === 'object' && toolResult.error !== null && /INVALID_ARGUMENTS/.test(toolResult.error.code)
+      ? { ...toolResult, validationStatus: 'invalid' }
+      : toolResult)
+    : rawToolResults?.length === 1
+      ? rawToolResults[0] ?? rawToolResult ?? (toolResults?.[0]?.success === false ? toolResults[0] : null)
+      : rawToolResult ?? toolResult ?? null;
   return {
     flowId,
     userId: request.userId,
     intent: toolResult?.tool ?? 'general-response',
     memoryMatches,
-    toolResult: rawToolResults?.length === 1 ? rawToolResults[0] : rawToolResult ?? toolResult ?? null,
+    toolResult: normalizedPrimaryRaw,
     ...(rawToolResults && rawToolResults.length > 1 ? { toolResults: rawToolResults } : {}),
     availableTools: toolList,
     response: aiResponse.content,
@@ -707,6 +1489,8 @@ export async function generateSynthesis(
     workflowStatus: deliveryStatus === 'failed' ? 'failed' : 'succeeded',
     deliveryStatus,
     deliveryMessageId,
+    sentByAi: deliveryStatus === 'accepted' || Boolean(request.conversationKey),
+    fallbackUsed: availabilityFallbackUsed || Boolean(fallbackReason),
   };
 }
 
@@ -734,5 +1518,6 @@ export function finishDirect(
     timings,
     workflowStatus: 'succeeded',
     deliveryStatus: 'not_requested',
+    fallbackUsed: false,
   };
 }

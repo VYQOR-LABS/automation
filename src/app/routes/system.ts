@@ -36,13 +36,13 @@ export async function registerSystemRoutes(api: FastifyInstance, context: AppRou
             type: 'object',
             properties: {
               status: { type: 'string', example: 'ok' },
-              app: { type: 'string', example: 'Vico AI' },
+              app: { type: 'string', example: 'vicoAI' },
               timestamp: { type: 'string', format: 'date-time' },
             },
             required: ['status', 'app', 'timestamp'],
             example: {
               status: 'ok',
-              app: 'Vico AI',
+              app: 'vicoAI',
               timestamp: '2026-11-14T12:00:00.000Z',
             },
           },

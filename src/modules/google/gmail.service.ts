@@ -172,4 +172,38 @@ export class GmailService {
         : {}),
     };
   }
+
+  async getThread(threadId: string) {
+    const authClient = await this.googleAuthService.getAuthenticatedGoogleClient();
+    const gmailClient = this.createGmailClient(authClient);
+    const response = await logGoogleApiRequest({
+        service: 'gmail',
+        operation: 'users.threads.get',
+        request: () => gmailClient.users.threads.get({
+          userId: 'me',
+          id: threadId,
+          format: 'full',
+        }),
+    });
+
+    return (response.data.messages ?? []).flatMap((message) => {
+        if (!message.id) return [];
+        const headers = message.payload?.headers ?? [];
+        const header = (name: string) =>
+          headers.find((item) => item.name?.toLowerCase() === name)?.value;
+        return [{
+          id: message.id,
+          threadId: message.threadId ?? threadId,
+          snippet: message.snippet,
+          internalDate: message.internalDate,
+          labelIds: message.labelIds ?? [],
+          from: header('from'),
+          to: header('to'),
+          subject: header('subject'),
+          date: header('date'),
+          body: getMimeBody(message.payload, 'text/plain') ??
+            getMimeBody(message.payload, 'text/html'),
+        }];
+    });
+  }
 }

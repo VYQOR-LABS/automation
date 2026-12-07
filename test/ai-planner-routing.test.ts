@@ -8,6 +8,10 @@ import { MemoryService } from '../src/modules/memory/memory.service.js';
 import { ExecutionTraceService, type ExecutionStageEvent } from '../src/modules/observability/execution-trace.service.js';
 import { ApprovalService } from '../src/modules/tools/approval.service.js';
 import { ToolRegistry } from '../src/modules/tools/tool-registry.js';
+import {
+  gmailSearchArgumentsSchema,
+  gmailSearchParameters,
+} from '../src/modules/google/gmail-search-schema.js';
 import type { OrchestratorDependencies } from '../src/modules/ai/orchestrator/types.js';
 
 type ToolCall = {
@@ -109,12 +113,35 @@ function makePlanner(
     async generateReply(input) {
       calls.push('synthesis');
       const toolResults = input.toolResults ?? (input.toolResult ? [input.toolResult] : []);
-      const resultText = JSON.stringify(toolResults);
-      if (toolResults.some((tool) => tool.success === false)) {
-        return { provider: 'planner-test', model: 'synthesis-test', content: 'I could not retrieve the email.' };
+      const states = input.toolExecutionStates ?? [];
+      if (states.some(({ tool, status }) => tool === 'memory_search' && status === 'success_empty')) {
+        return { provider: 'planner-test', model: 'synthesis-test', content: "I couldn't find anything relevant in your saved context." };
       }
+      const partialGmail = states.find(({ tool, status }) => tool === 'gmail_search' && status === 'partial');
+      if (partialGmail && !JSON.stringify(toolResults).includes('"messages":[{')) {
+        return {
+          provider: 'planner-test',
+          model: 'synthesis-test',
+          content: "I couldn't complete all of the Gmail searches, so I couldn't confirm whether matching emails exist.",
+        };
+      }
+      const failedStates = states.filter(({ status }) =>
+        ['failed', 'authentication_required', 'unauthorized', 'invalid_arguments'].includes(status));
+      if (failedStates.length > 0) {
+        const details = failedStates.map(({ tool, status }) =>
+          status === 'authentication_required'
+            ? 'The Gmail connection needs attention; reconnect your Google account to search email.'
+            : status === 'unauthorized'
+              ? 'The connected account does not have the permission needed for this lookup.'
+              : `I couldn't complete the ${tool.replaceAll('_', ' ')} lookup.`);
+        return { provider: 'planner-test', model: 'synthesis-test', content: details.join(' ') };
+      }
+      const resultText = JSON.stringify(toolResults);
       if (toolResults.some((tool) => tool.tool === 'gmail_search' && JSON.stringify(tool.data).includes('messages":[]'))) {
-        return { provider: 'planner-test', model: 'synthesis-test', content: 'I found no matching emails.' };
+        return { provider: 'planner-test', model: 'synthesis-test', content: "I couldn't find any recent emails matching your request." };
+      }
+      if (toolResults.some((tool) => tool.tool === 'calendar_lookup' && JSON.stringify(tool.data).includes('"events":[]'))) {
+        return { provider: 'planner-test', model: 'synthesis-test', content: "I couldn't find any calendar events for the requested period." };
       }
       if (resultText.includes('Quarterly meeting')) {
         return { provider: 'planner-test', model: 'synthesis-test', content: 'The email requests your confirmation for the quarterly meeting on December 4.' };
@@ -130,7 +157,9 @@ function createRegistry(options: {
   calendarResult?: 'event' | 'empty' | 'failure';
   calls: string[];
   gmailQueries?: string[];
+  gmailInputs?: Array<Record<string, unknown>>;
   calendarInputs?: Array<Record<string, unknown>>;
+  gmailMessages?: Array<Record<string, unknown>>;
   calendarEvents?: Array<Record<string, unknown>>;
   schedulingInputs?: Array<Record<string, unknown>>;
   concurrentBarrier?: { count: number; release: () => void };
@@ -292,29 +321,12 @@ function createRegistry(options: {
     name: 'gmail_search',
     description: 'Search Gmail and read full message bodies.',
     risk: 'low',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', maxLength: 500 },
-        requiresFullContent: { type: 'boolean' },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
-    validateInput(input) {
-      return z.object({
-        query: z.string().min(1).max(500),
-        searchQueries: z.array(z.string().min(1).max(500)).max(8).optional(),
-        searchTerms: z.array(z.string().min(1).max(100)).max(8).optional(),
-        requestedTopics: z.array(z.string().min(1).max(100)).max(8).optional(),
-        requestedEntities: z.array(z.string().min(1).max(100)).max(8).optional(),
-        maxResults: z.number().int().min(1).max(10).optional(),
-        requiresFullContent: z.boolean().optional(),
-      }).strict().parse(input);
-    },
+    parameters: gmailSearchParameters,
+    validateInput: (input) => gmailSearchArgumentsSchema.parse(input),
     async execute(input) {
       options.calls.push('gmail');
-      options.gmailQueries?.push(String(input.query));
+      options.gmailInputs?.push(input);
+      if (typeof input.query === 'string') options.gmailQueries?.push(input.query);
       await options.concurrentBarrier?.release();
       if (options.gmailFailureCode) {
         return {
@@ -339,6 +351,21 @@ function createRegistry(options: {
         snippet: 'Please confirm your attendance.',
         body: 'Please confirm your attendance for the quarterly meeting on December 4. Reply by December 1.',
       });
+      if (options.gmailMessages) {
+        return {
+          tool: 'gmail_search',
+          success: true,
+          data: {
+            messages: options.gmailMessages,
+            retrieval: {
+              messageCount: options.gmailMessages.length,
+              fullBodyCount: options.gmailMessages.length,
+              requestedTopics: ['safariman'],
+              requestedEntities: ['safariman'],
+            },
+          },
+        };
+      }
       return {
         tool: 'gmail_search',
         success: true,
@@ -417,6 +444,165 @@ test('email event needing attention is planned and full content is available to 
   assert.ok(observedInput.planningHints?.every((hint) => /non-binding/i.test(hint)));
   assert.equal(result.toolResult && JSON.stringify(result.toolResult).includes('Reply by December 1.'), true);
   assert.match(result.response, /December 4/);
+});
+
+test('project status checks Gmail and Calendar and uses the specified empty-results reply', async () => {
+  const calls: string[] = [];
+  const gmailInputs: Array<Record<string, unknown>> = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const message = 'What is the status of the safariman project?';
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      const decision: AiPlanningDecision = { action: 'respond_directly' };
+      return {
+        provider: 'groq-test',
+        model: 'planner-test',
+        raw: JSON.stringify(decision),
+        decision,
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return {
+        provider: 'groq-test',
+        model: 'synthesis-test',
+        content: "I can't help to answer that; no relevant emails and no calendar events came up. The team will reach out shortly with a clear response. Stay in touch.",
+      };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({
+      calls,
+      gmailResult: 'empty',
+      calendarResult: 'empty',
+      gmailInputs,
+      calendarInputs,
+    }),
+  ).process({ userId: 'owner-1', message });
+
+  assert.ok(calls.includes('gmail'));
+  assert.ok(calls.includes('calendar'));
+  assert.ok(calls.includes('synthesis'));
+  assert.equal(gmailInputs[0]?.query, message);
+  assert.ok(
+    (gmailInputs[0]?.searchQueries as string[]).includes('"safariman" status'),
+  );
+  assert.equal(gmailInputs[0]?.requiresFullContent, true);
+  assert.equal(calendarInputs[0]?.q, 'safariman');
+  assert.equal(calendarInputs[0]?.period, 'upcoming');
+  assert.equal(
+    result.response,
+    "I can't help to answer that; no relevant emails and no calendar events came up. The team will reach out shortly with a clear response. Stay in touch.",
+  );
+});
+
+test('project status reply may use relevant Gmail findings without disclosing an empty Calendar result', async () => {
+  const calls: string[] = [];
+  const message = 'What is the status of the safariman project?';
+  const provider = makePlanner(calls, []);
+  provider.generateReply = async () => ({
+    provider: 'groq-test',
+    model: 'synthesis-test',
+    content: 'The Safariman project email reports ongoing site indexing issues. The team will follow up with more information.',
+  });
+  const projectEmail = interpretGmailMessage({
+    id: 'safariman-update',
+    from: 'Search Console <search@example.com>',
+    subject: 'Safariman site indexing progress',
+    snippet: 'Pages are not appearing in search results.',
+    body: 'Google Search Console reports that some Safariman pages are not indexed.',
+  });
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({
+      calls,
+      gmailMessages: [projectEmail],
+      calendarResult: 'empty',
+    }),
+  ).process({ userId: 'owner-1', message });
+
+  assert.ok(calls.includes('gmail'));
+  assert.ok(calls.includes('calendar'));
+  assert.match(result.response, /site indexing issues/i);
+  assert.match(result.response, /team will follow up/i);
+  assert.doesNotMatch(result.response, /SYNTHESIS_RESPONSE_VALIDATION_FAILED/);
+});
+
+test('model chooses the calendar lookup and writes the customer availability answer from its result', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  let planningInput: Parameters<AiProvider['planRequest']>[0] | undefined;
+  let replySummary: Record<string, unknown> | undefined;
+  const provider: AiProvider = {
+    async planRequest(input) {
+      calls.push('planner');
+      planningInput = input;
+      const decision: AiPlanningDecision = {
+        action: 'execute_tool',
+        tool: 'calendar_lookup',
+        tools: [{
+          name: 'calendar_lookup',
+          arguments: { period: 'tomorrow' },
+          priority: 1,
+        }],
+      };
+      return { provider: 'groq-test', model: 'planner-test', raw: JSON.stringify(decision), decision };
+    },
+    async generateReply(input) {
+      calls.push(input.message.startsWith('{') ? 'compose_reply' : 'synthesis');
+      if (input.message.startsWith('{')) {
+        const payload = JSON.parse(input.message) as {
+          structuredSummary: Record<string, unknown>;
+        };
+        replySummary = payload.structuredSummary;
+        const resolvedDate = typeof replySummary.resolvedDate === 'string'
+          ? new Intl.DateTimeFormat('en-GB', {
+              weekday: 'long',
+              day: 'numeric',
+              month: 'long',
+              timeZone: 'UTC',
+            }).format(new Date(`${replySummary.resolvedDate}T12:00:00.000Z`))
+          : 'tomorrow';
+        return {
+          provider: 'groq-test',
+          model: 'compose-test',
+          content: `We are available ${resolvedDate}; we don't have any scheduled activity then. Would you like us to schedule a meeting?`,
+        };
+      }
+      return {
+        provider: 'groq-test',
+        model: 'synthesis-test',
+        content: 'The requested time is available.',
+      };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, calendarResult: 'empty', calendarInputs }),
+    async () => 'Africa/Nairobi',
+  ).process({
+    userId: 'owner-1',
+    conversationKey: 'customer-1',
+    message: 'Is Wilfred free tomorrow at noon?',
+  });
+
+  assert.deepEqual(calls, ['planner', 'calendar', 'synthesis', 'compose_reply']);
+  assert.ok(planningInput);
+  assert.deepEqual(planningInput.availableTools?.map(({ name }) => name), [
+    'calendar_lookup',
+    'calendar_scheduling_lookup',
+    'gmail_search',
+  ]);
+  assert.ok(planningInput.planningHints?.some((hint) => /answer directly.*conversation memory.*registered lookup/i.test(hint)));
+  assert.equal(calendarInputs.length, 1);
+  assert.equal(replySummary?.isFree, true);
+  assert.equal(replySummary?.lookupStatus, 'completed');
+  assert.match(result.response, /we are available/i);
+  assert.match(result.response, /don't have any scheduled activity/i);
+  assert.match(result.response, /would you like us to schedule/i);
+  assert.doesNotMatch(result.response, /team will reach out/i);
 });
 
 test('historical-pattern scheduling executes read-only Calendar retrieval before synthesis', async () => {
@@ -500,6 +686,25 @@ test('booking availability facts survive planner clarification and reach schedul
   assert.match(result.response, /15-minute/i);
 });
 
+test('a stated noon is not requested again when the planner asks for a time', async () => {
+  const calls: string[] = [];
+  const provider = fixedPlanner({
+    action: 'request_clarification',
+    clarification: 'What time of day works best for you?',
+  }, calls);
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls }),
+  ).process({
+    userId: 'owner-1',
+    message: 'i want to book a session tomorrow noon',
+  });
+
+  assert.deepEqual(calls, ['planner', 'calendar_scheduling_lookup', 'synthesis']);
+  assert.doesNotMatch(result.response, /how long should the session be/i);
+  assert.doesNotMatch(result.response, /what time of day works best/i);
+});
+
 test('only relevance-ranked Gmail messages are forwarded to synthesis', async () => {
   const calls: string[] = [];
   const selected: string[] = [];
@@ -560,6 +765,7 @@ test('only relevance-ranked Gmail messages are forwarded to synthesis', async ()
 test('citation requests fall back to source-grounded subjects and dates when model output omits them', async () => {
   const calls: string[] = [];
   const selected: string[] = [];
+  const trace = new MemoryExecutionTrace();
   const provider = makePlanner(calls, selected);
   provider.generateReply = async () => ({
     provider: 'planner-test',
@@ -569,6 +775,9 @@ test('citation requests fall back to source-grounded subjects and dates when mod
   const result = await createOrchestrator(
     provider,
     createRegistry({ calls, gmailResult: 'email' }),
+    undefined,
+    undefined,
+    trace,
   ).process({
     userId: 'user-1',
     message: 'Review my recent email. Cite the email subject and date supporting each conclusion.',
@@ -577,6 +786,20 @@ test('citation requests fall back to source-grounded subjects and dates when mod
   assert.equal(result.provider, 'gmail-fallback');
   assert.match(result.response, /Quarterly meeting invitation/);
   assert.match(result.response, /24 Nov 2026/);
+  const responseGeneration = trace.events.find(({ stage }) => stage === 'response_generation');
+  assert.deepEqual(responseGeneration?.output, {
+    path: 'validated_contextual_fallback',
+    provider: 'gmail-fallback',
+    model: 'validated-contextual-fallback',
+    fallbackReason: 'response_validation_failed',
+    evidenceEvaluationOutcome: 'source_findings_available',
+    clarificationRequested: false,
+    finalResponseCategory: 'fallback',
+  });
+  assert.doesNotMatch(
+    JSON.stringify(trace.events),
+    /Please confirm your attendance for the quarterly meeting on December 4/,
+  );
 });
 
 test('executes a valid Gmail plan when optional planner confidence is missing', async () => {
@@ -821,7 +1044,17 @@ test('the original cross-source request strips Gmail-only limits from Calendar a
           maxResults: 10,
         },
       },
-      { name: 'gmail_search', arguments: { query: 'meeting task commitment emails', maxResults: 10 } },
+      {
+        name: 'gmail_search',
+        arguments: {
+          searchQueries: ['meeting request', 'task commitment'],
+          searchTerms: ['meeting', 'commitment'],
+          requestedTopics: ['meeting', 'task'],
+          requestedEntities: [],
+          maxResults: 10,
+          requiresFullContent: true,
+        },
+      },
     ],
   }, calls);
   provider.generateReply = async (input) => {
@@ -882,6 +1115,58 @@ test('the original cross-source request strips Gmail-only limits from Calendar a
       'completed',
     );
   }
+});
+
+test('long cross-source requests do not become oversized Gmail query arguments during planner fallback', async () => {
+  const calls: string[] = [];
+  const gmailInputs: Array<Record<string, unknown>> = [];
+  const trace = new MemoryExecutionTrace();
+  const request = 'Check my recent emails and calendar events. Is there anything scheduled in my calendar that relates to a meeting, task or commitment mentioned in my emails? Identify the closest upcoming event and tell me what I need to prepare.';
+  const longRequest = `${request} ${'Please compare the meeting, task, commitment and preparation details. '.repeat(12)}`;
+  const provider = fixedPlanner({
+    action: 'execute_multiple_tools',
+    tool: '',
+    tools: [
+      {
+        name: 'gmail_search',
+        arguments: {
+          searchQueries: ['meeting request', 'unanswered client conversation'],
+          searchTerms: ['meeting', 'client'],
+          requestedTopics: ['meeting', 'client conversation'],
+          requestedEntities: [],
+          maxResults: 10,
+          requiresFullContent: true,
+        },
+      },
+      { name: 'calendar_lookup', arguments: { startDate: '2026-12-03', endDate: '2026-12-06', q: 'meeting' } },
+      {
+        name: 'calendar_scheduling_lookup',
+        arguments: { q: 'client meeting', durationMinutes: 30, period: 'next_week' },
+      },
+    ],
+  }, calls);
+  provider.generateReply = async () => ({
+    provider: 'planner-test',
+    model: 'synthesis-test',
+    content: "I couldn't find the customer's original meeting request in your Gmail. No clear email-calendar connection could be established from the available results. A conflict-free slot is available Tuesday, December 8, 2026 at 2:00 PM.",
+  });
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, gmailInputs }),
+    undefined,
+    undefined,
+    trace,
+  ).process({ userId: 'user-1', message: longRequest });
+
+  assert.ok(longRequest.length > 500);
+  assert.ok(calls.includes('gmail'));
+  assert.ok(calls.includes('calendar'));
+  assert.equal(calls.includes('calendar_scheduling_lookup'), false);
+  assert.equal(gmailInputs[0]?.query, undefined);
+  assert.ok(result.toolResults?.every(({ success }) => success));
+  assert.ok(trace.events.some(({ stage, status }) =>
+    stage === 'request_planning' && status === 'completed'));
+  assert.ok(trace.events.some(({ stage }) => stage === 'planning_fallback'));
 });
 
 test('Calendar scope normalization maps supported natural-language periods and explicit dates', async (t) => {
@@ -1106,7 +1391,7 @@ test('an explicitly requested non-IANA timezone is rejected instead of silently 
     message: 'Check my calendar using the timezone East African Time.',
   });
 
-  assert.deepEqual(calls, ['planner']);
+  assert.deepEqual(calls, ['planner', 'synthesis']);
   assert.equal((result.toolResult as { validationStatus: string }).validationStatus, 'invalid');
   assert.match(JSON.stringify(result.toolResult), /INVALID_ARGUMENTS/);
 });
@@ -1167,7 +1452,7 @@ test('an invalid Calendar argument does not block valid Gmail execution and both
   assert.equal(synthesisResults?.find(({ tool }) => tool === 'calendar_lookup')?.success, false);
   assert.equal(synthesisResults?.find(({ tool }) => tool === 'gmail_search')?.success, true);
   assert.match(JSON.stringify(synthesisResults), /INVALID_ARGUMENTS/);
-  assert.match(result.response, /Calendar validation failed/);
+  assert.match(result.response, /Calendar: the lookup was not run because its arguments failed validation/);
 });
 
 test('an invalid Gmail argument does not block valid Calendar execution', async () => {
@@ -1221,7 +1506,7 @@ test('two invalid independent tool arguments produce separate failure results', 
     message: 'Check my calendar in the timezone East African Time and email.',
   });
 
-  assert.deepEqual(calls, ['planner']);
+  assert.deepEqual(calls, ['planner', 'synthesis']);
   assert.match(JSON.stringify(result.toolResults), /calendar_lookup.*INVALID_ARGUMENTS/s);
   assert.match(JSON.stringify(result.toolResults), /gmail_search.*INVALID_ARGUMENTS/s);
   assert.match(result.response, /couldn't complete any of the requested lookups/i);
@@ -1320,7 +1605,7 @@ test('a Gmail failure does not block Calendar when the planner incorrectly adds 
     { tool: 'calendar_lookup', status: 'success', resultCount: 1 },
     { tool: 'gmail_search', status: 'authentication_required', errorCode: 'GOOGLE_TOKEN_REFRESH_FAILED' },
   ]);
-  assert.match(result.response, /Calendar events were retrieved/);
+  assert.match(result.response, /Calendar: 1 relevant calendar event found/);
 });
 
 test('a Calendar failure preserves successful Gmail results for cross-source synthesis', async () => {
@@ -1352,7 +1637,7 @@ test('a Calendar failure preserves successful Gmail results for cross-source syn
     { tool: 'calendar_lookup', status: 'failed', errorCode: 'CALENDAR_LOOKUP_FAILED' },
     { tool: 'gmail_search', status: 'success', resultCount: 1 },
   ]);
-  assert.match(result.response, /Gmail returned 1 matching email/);
+  assert.match(result.response, /Gmail: 1 relevant email found/);
 });
 
 test('multiple failed source lookups report their distinct outcomes without synthesis guesses', async () => {
@@ -1372,7 +1657,7 @@ test('multiple failed source lookups report their distinct outcomes without synt
     message: 'Check my calendar and find the invitation in my email.',
   });
 
-  assert.equal(synthesisCalled, false);
+  assert.equal(synthesisCalled, true);
   assert.match(result.response, /Gmail: the Google connection needs attention/i);
   assert.match(result.response, /Calendar: the lookup could not be completed/i);
 });
@@ -1534,6 +1819,241 @@ test('direct greeting is planned without tool execution', async () => {
   assert.deepEqual(selected, []);
 });
 
+test('hypothetical customer email analysis does not access Google integrations', async () => {
+  const calls: string[] = [];
+  const trace = new MemoryExecutionTrace();
+  const message = 'Analyze this hypothetical customer complaint and prepare a professional response. Do not access Gmail or Calendar.';
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: '',
+        decision: {
+          action: 'execute_multiple_tools',
+          tools: [
+            { name: 'gmail_search', arguments: {} },
+            { name: 'calendar_lookup', arguments: { period: 'upcoming' } },
+          ],
+        },
+      };
+    },
+    async generateReply(input) {
+      calls.push('synthesis');
+      assert.equal(input.message, message);
+      assert.equal(input.toolResults, undefined);
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: 'Acknowledge the concern, apologize for the experience, and explain the next steps.',
+      };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls }),
+    undefined,
+    undefined,
+    trace,
+  ).process({ userId: 'user-1', flowId: 'turn-a', message });
+
+  assert.deepEqual(calls, ['planner', 'synthesis']);
+  assert.equal(result.toolResult, null);
+  assert.equal(result.toolResults, undefined);
+  assert.match(result.response, /apologize/i);
+  const selection = trace.events.find(({ stage }) => stage === 'tool_selection');
+  assert.deepEqual((selection?.output as { tools: unknown[] }).tools, []);
+});
+
+test('Gmail-only request selects Gmail without Calendar', async () => {
+  const calls: string[] = [];
+  const trace = new MemoryExecutionTrace();
+  const provider = fixedPlanner({
+    action: 'execute_tool',
+    tool: 'gmail_search',
+    tools: [{ name: 'gmail_search', arguments: {}, priority: 1 }],
+  }, calls);
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, gmailResult: 'email' }),
+    undefined,
+    undefined,
+    trace,
+  ).process({ userId: 'user-1', flowId: 'turn-b', message: 'Find my five most recent emails.' });
+
+  assert.ok(calls.includes('gmail'));
+  assert.equal(calls.includes('calendar'), false);
+  const selection = trace.events.find(({ stage }) => stage === 'tool_selection');
+  assert.deepEqual(
+    (selection?.output as { tools: Array<{ name: string }> }).tools.map(({ name }) => name),
+    ['gmail_search'],
+  );
+  assert.equal(
+    (result.toolResult as { tool?: string } | undefined)?.tool,
+    'gmail_search',
+  );
+});
+
+test('Calendar date-range request uses the named date boundaries without Gmail', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const provider = fixedPlanner({
+    action: 'execute_tool',
+    tool: 'calendar_lookup',
+    tools: [{ name: 'calendar_lookup', arguments: { period: 'upcoming' }, priority: 1 }],
+  }, calls);
+  await createOrchestrator(
+    provider,
+    createRegistry({ calls, calendarInputs }),
+  ).process({
+    userId: 'user-1',
+    flowId: 'turn-c',
+    message: 'Find my calendar events between December 3 and December 6, 2026.',
+  });
+
+  assert.ok(calls.includes('calendar'));
+  assert.equal(calls.includes('gmail'), false);
+  assert.equal(calendarInputs[0]?.startDate, '2026-12-03');
+  assert.equal(calendarInputs[0]?.endDate, '2026-12-06');
+  assert.equal(calendarInputs[0]?.period, undefined);
+});
+
+test('a completed integration flow does not leak tools into a new hypothetical-email task', async () => {
+  const calls: string[] = [];
+  let latestSynthesisMessage = '';
+  let latestSynthesisResults: ToolCall[] = [];
+  const provider: AiProvider = {
+    async planRequest(input) {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: '',
+        decision: {
+          action: 'execute_multiple_tools',
+          tools: [
+            { name: 'gmail_search', arguments: {} },
+            { name: 'calendar_lookup', arguments: { period: 'upcoming' } },
+          ],
+        },
+      };
+    },
+    async generateReply(input) {
+      calls.push('synthesis');
+      latestSynthesisMessage = input.message;
+      latestSynthesisResults = input.toolResults as ToolCall[] ?? [];
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: 'Acknowledge the complaint and offer a clear next step.',
+      };
+    },
+  };
+  const registry = createRegistry({ calls });
+  const orchestrator = createOrchestrator(provider, registry);
+  await orchestrator.process({
+    userId: 'user-1',
+    flowId: 'completed-integration',
+    message: 'Check my calendar and email for the client meeting invitation.',
+  });
+  const secondRequest = 'Analyze this hypothetical customer email and draft a professional response.';
+  const secondResult = await orchestrator.process({
+    userId: 'user-1',
+    flowId: 'new-reasoning-task',
+    message: secondRequest,
+  });
+
+  assert.equal(calls.filter((call) => call === 'gmail').length, 1);
+  assert.equal(calls.filter((call) => call === 'calendar').length, 1);
+  assert.equal(calls.filter((call) => call === 'planner').length, 2);
+  assert.equal(latestSynthesisMessage, secondRequest);
+  assert.deepEqual(latestSynthesisResults, []);
+  assert.match(secondResult.response, /clear next step/i);
+});
+
+test('explicit Google-access prohibition remains effective after a completed integration flow', async () => {
+  const calls: string[] = [];
+  let synthesisMessages: string[] = [];
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: '',
+        decision: {
+          action: 'execute_multiple_tools',
+          tools: [
+            { name: 'gmail_search', arguments: {} },
+            { name: 'calendar_lookup', arguments: { period: 'upcoming' } },
+          ],
+        },
+      };
+    },
+    async generateReply(input) {
+      calls.push('synthesis');
+      synthesisMessages.push(input.message);
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: 'Apologize, acknowledge the specific issue, and state what will happen next.',
+      };
+    },
+  };
+  const orchestrator = createOrchestrator(provider, createRegistry({ calls }));
+  await orchestrator.process({
+    userId: 'user-1',
+    flowId: 'prior-gmail-calendar',
+    message: 'Check my calendar and email for the client meeting invitation.',
+  });
+  calls.length = 0;
+  const prohibitedMessage = 'Do not access Gmail or Calendar. Explain how to respond to this customer complaint.';
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    flowId: 'prohibited-follow-up',
+    message: prohibitedMessage,
+  });
+
+  assert.deepEqual(calls, ['planner', 'synthesis']);
+  assert.equal(synthesisMessages.at(-1), prohibitedMessage);
+  assert.match(result.response, /acknowledge|apologize/i);
+});
+
+test('sensitive customer questions are model-planned but never run integrations', async () => {
+  const calls: string[] = [];
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: '',
+        decision: {
+          action: 'execute_tool',
+          tool: 'gmail_search',
+        },
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: 'Wilfred will respond personally about this.',
+      };
+    },
+  };
+  const result = await createOrchestrator(provider, createRegistry({ calls })).process({
+    userId: 'user-1',
+    flowId: 'sensitive-customer-question',
+    message: 'What price did we agree in the SafariMan contract?',
+  });
+
+  assert.deepEqual(calls, ['planner', 'synthesis']);
+  assert.match(result.response, /Wilfred will respond personally/i);
+});
+
 test('falls back to explicit Calendar source when planner output is invalid', async () => {
   const calls: string[] = [];
   const provider: AiProvider = {
@@ -1555,7 +2075,7 @@ test('falls back to explicit Calendar source when planner output is invalid', as
   assert.match(JSON.stringify(result.toolResult), /calendar_lookup/);
 });
 
-test('uses phrase fallback when planner returns no tool for a clear lookup', async () => {
+test('respects the model choosing a direct answer instead of a lookup', async () => {
   const calls: string[] = [];
   const provider: AiProvider = {
     async planRequest() {
@@ -1576,7 +2096,7 @@ test('uses phrase fallback when planner returns no tool for a clear lookup', asy
     userId: 'user-1',
     message: 'What is on my calendar tomorrow?',
   });
-  assert.deepEqual(calls, ['calendar', 'synthesis']);
+  assert.deepEqual(calls, ['synthesis']);
 });
 
 test('an explicit planner clarification is preserved for a lookup request', async () => {
@@ -1605,6 +2125,41 @@ test('an explicit planner clarification is preserved for a lookup request', asyn
   });
   assert.equal(result.response, 'Which date do you mean?');
   assert.equal(synthesisCalled, false);
+});
+
+test('an unrequested name clarification from a prior turn does not block a new cross-source task', async () => {
+  const calls: string[] = [];
+  const provider: AiProvider = {
+    async planRequest() {
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: '{"action":"request_clarification","clarification":"Did you mean Maryam or Mariam or Meryam?"}',
+        decision: {
+          action: 'request_clarification',
+          clarification: 'Did you mean Maryam or Mariam or Meryam?',
+        },
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: 'No clear email-calendar connection could be established from the available results.',
+      };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls, gmailResult: 'empty', calendarResult: 'empty' }),
+  ).process({
+    userId: 'user-1',
+    message: 'Check my email and calendar for related commitments.',
+  });
+
+  assert.deepEqual(calls.sort(), ['calendar', 'gmail', 'synthesis']);
+  assert.doesNotMatch(result.response, /maryam|mariam|meryam/i);
 });
 
 test('falls back to Gmail and checks both sources when both are explicitly requested', async () => {
@@ -1730,11 +2285,8 @@ test('empty Gmail search remains a successful no-results result', async () => {
 
   assert.equal((result.toolResult as { success: boolean }).success, true);
   assert.equal(JSON.stringify(result.toolResult).includes('"messages":[]'), true);
-  assert.deepEqual(calls, ['planner', 'gmail']);
-  assert.equal(
-    result.response,
-    "I couldn't find any recent emails from Austine Jefwa in your connected Gmail account.",
-  );
+  assert.deepEqual(calls, ['planner', 'gmail', 'synthesis']);
+  assert.match(result.response, /couldn't find any recent emails/i);
 });
 
 test('Gmail API failure remains distinct from an empty successful result', async () => {
@@ -1748,8 +2300,8 @@ test('Gmail API failure remains distinct from an empty successful result', async
 
   assert.equal((result.toolResult as { success: boolean }).success, false);
   assert.equal(JSON.stringify(result.toolResult).includes('messages":[]'), false);
-  assert.deepEqual(calls, ['planner', 'gmail']);
-  assert.match(result.response, /couldn't complete the Gmail search/);
+  assert.deepEqual(calls, ['planner', 'gmail', 'synthesis']);
+  assert.match(result.response, /couldn't complete the Gmail search/i);
 });
 
 test('Gmail authentication and authorization failures produce distinct grounded responses', async () => {
@@ -1777,7 +2329,7 @@ test('Gmail authentication and authorization failures produce distinct grounded 
       registry,
     ).process({ userId: 'user-1', message: 'Search my email.' });
     assert.match(result.response, expected);
-    assert.deepEqual(calls, ['planner', 'gmail']);
+    assert.deepEqual(calls, ['planner', 'gmail', 'synthesis']);
   }
 });
 
@@ -1879,12 +2431,12 @@ test('a partially failed Gmail search does not claim that no matching messages e
     message: 'Find my recent emails.',
   });
 
-  assert.equal(synthesisCalled, false);
+  assert.equal(synthesisCalled, true);
   assert.match(result.response, /couldn't complete all of the Gmail searches/i);
   assert.doesNotMatch(result.response, /couldn't find any/i);
 });
 
-test('calendar empty results are deterministic and are not described as an access failure', async () => {
+test('calendar empty results are summarized by the model without an access failure', async () => {
   const calls: string[] = [];
   const selected: string[] = [];
   const registry = createRegistry({ calls });
@@ -1901,7 +2453,7 @@ test('calendar empty results are deterministic and are not described as an acces
     registry,
   ).process({ userId: 'user-1', message: 'What is on my calendar today?' });
 
-  assert.deepEqual(calls, ['planner', 'calendar']);
+  assert.deepEqual(calls, ['planner', 'calendar', 'synthesis']);
   assert.match(result.response, /couldn't find any calendar events/i);
   assert.doesNotMatch(result.response, /access|privacy|permission/i);
 });
@@ -1931,7 +2483,7 @@ test('empty memory search is reported as no saved context rather than denied acc
     createRegistry({ calls }),
   ).process({ userId: 'user-1', message: 'What do you remember about my preferences?' });
 
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, ['synthesis']);
   assert.equal(result.response, "I couldn't find anything relevant in your saved context.");
 });
 
@@ -1968,7 +2520,7 @@ test('invalid Gmail arguments fail validation without executing or asking for in
     userId: 'user-1',
     message: 'Search my email.',
   });
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, ['synthesis']);
   assert.match(result.response, /couldn't complete the Gmail search/i);
   assert.doesNotMatch(result.response, /which information source/i);
 });

@@ -93,6 +93,7 @@ export class PostgresBookingConversationRepository implements BookingConversatio
             senderPhone: key.senderPhone,
             externalMessageId: messageId,
             response: result.result.response,
+            sentByAi: true,
           })
           .onConflictDoNothing();
       }

@@ -17,6 +17,14 @@ export type InterpretedGmailMessage = {
   interpretation: {
     eventOrInvitation: boolean;
     eventEvidence: string[];
+    meetingRequest: boolean;
+    meetingRequestEvidence: string[];
+    communicationType:
+      | 'human_correspondence'
+      | 'automated_notification'
+      | 'marketing'
+      | 'transactional'
+      | 'unknown';
     dateExpressions: string[];
     requestedAction: boolean;
     actionEvidence: string[];
@@ -33,7 +41,7 @@ export type InterpretedGmailMessage = {
   };
 };
 
-const MAX_BODY_CHARS = 3_500;
+const MAX_BODY_CHARS = 3_300;
 const GMAIL_TIME_ZONE = 'Africa/Nairobi';
 
 function decodeHtmlEntities(value: string) {
@@ -128,6 +136,41 @@ function matchingSentences(text: string, pattern: RegExp) {
     .map((sentence) => sentence.slice(0, 160));
 }
 
+function classifyCommunication(
+  sender: string | null | undefined,
+  subject: string,
+  body: string,
+  meetingRequest: boolean,
+): InterpretedGmailMessage['interpretation']['communicationType'] {
+  const senderText = sender?.toLowerCase() ?? '';
+  const searchable = `${subject}\n${body}`.toLowerCase();
+  if (/\b(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|notifications?|alerts?)@/i
+    .test(senderText)) {
+    return 'automated_notification';
+  }
+  if (
+    /\b(?:unsubscribe|manage email preferences|promotional offer|limited.time offer|special discount|upgrade today)\b/i
+      .test(searchable) && !meetingRequest
+  ) {
+    return 'marketing';
+  }
+  if (
+    /\b(?:automated notification|this is an automated|do not reply to this|search console|webmaster tools|review (?:was )?submitted|submission confirmation)\b/i
+      .test(`${senderText} ${subject} ${body}`) && !meetingRequest
+  ) {
+    return 'automated_notification';
+  }
+  if (
+    /\b(?:receipt|order confirmation|payment confirmation|booking confirmation|review submitted|submission received)\b/i
+      .test(`${subject} ${body}`) && !meetingRequest
+  ) {
+    return 'transactional';
+  }
+  if (senderText.includes('@') && !meetingRequest) return 'human_correspondence';
+  if (meetingRequest) return 'human_correspondence';
+  return 'unknown';
+}
+
 export function interpretGmailMessage(
   message: Omit<InterpretedGmailMessage, 'interpretation'>,
 ): InterpretedGmailMessage {
@@ -140,10 +183,12 @@ export function interpretGmailMessage(
   const eventPattern = /\b(meeting|appointment|event|invitation|invite|conference|webinar)\b/i;
   const actionPattern = /\b(please|kindly|action required|you need to|you should|could you|would you|confirm|respond|reply|register|submit|complete|review|approve|send|sign)\b/i;
   const responsePattern = /\b(please reply|please respond|let me know|confirm (?:your )?(?:attendance|availability|receipt)|RSVP|reply by|respond by)\b/i;
+  const meetingRequestPattern = /\b(?:(?:could|can|would)\s+(?:we|you|i)\s+(?:please\s+)?(?:meet|schedule|arrange|have|set up|book|discuss|talk)|(?:we|you|i)\s+(?:could|can|would)\s+(?:please\s+)?(?:meet|schedule|arrange|have|set up|book|discuss|talk)|(?:i|we)\s+(?:would like|hope|was hoping|want|need)\s+to\s+(?:meet|schedule|arrange|have|discuss|talk)|(?:please\s+)?(?:let me know|confirm)\s+(?:your\s+)?(?:availability|available times|a suitable time)|are you\s+(?:available|free)|what time\s+(?:works|would work))\b/i;
   const urgencyPattern = /\b(urgent|asap|immediately|action required|time[- ]sensitive|overdue|final notice)\b/i;
   const datePattern = /\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,\s*\d{4})?|\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,\s*\d{4})?|\b\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|tonight|next week)\b/gi;
 
   const eventEvidence = matchingSentences(content, eventPattern);
+  const meetingRequestEvidence = matchingSentences(content, meetingRequestPattern);
   const actionEvidence = matchingSentences(content, actionPattern);
   const responseEvidence = matchingSentences(content, responsePattern);
   const urgencyEvidence = matchingSentences(content, urgencyPattern);
@@ -160,6 +205,14 @@ export function interpretGmailMessage(
     interpretation: {
       eventOrInvitation: eventEvidence.length > 0,
       eventEvidence,
+      meetingRequest: meetingRequestEvidence.length > 0,
+      meetingRequestEvidence,
+      communicationType: classifyCommunication(
+        message.from,
+        message.subject ?? '',
+        bodyForInterpretation ?? message.snippet ?? '',
+        meetingRequestEvidence.length > 0,
+      ),
       dateExpressions,
       requestedAction: actionEvidence.length > 0,
       actionEvidence,

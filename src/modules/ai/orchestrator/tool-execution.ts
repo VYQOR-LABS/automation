@@ -1,10 +1,19 @@
 import { logger } from '../../../lib/logger.js';
 import { config } from '../../../config.js';
+import {
+  getRelativeCalendarDateRange,
+  resolveWeekdayCalendarDate,
+} from '../../google/calendar/time-range.js';
+import { randomUUID } from 'node:crypto';
 import type { ApprovalService } from '../../tools/approval.service.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import type { AiPlannedTool } from '../provider.js';
 import type { OrchestratorRequest, OrchestratorTimings, ProviderToolResult } from './types.js';
-import { validateToolPlan, type ToolPlanFailure } from './tool-plan-validation.js';
+import {
+  summarizeToolArguments,
+  validateToolPlan,
+  type ToolPlanFailure,
+} from './tool-plan-validation.js';
 import { elapsedMs, isStructuredToolResult } from './utils.js';
 import type { ExecutionTraceRecorder } from '../../observability/execution-trace.service.js';
 
@@ -20,6 +29,18 @@ type ToolExecutionOptions = {
   resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
   executionTrace?: ExecutionTraceRecorder;
 };
+
+function configuredModel() {
+  return config.aiProvider === 'ollama'
+    ? config.ollamaModel
+    : config.aiProvider === 'groq'
+      ? config.groqAiModel
+      : config.openAiModel;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export type ToolExecutionResult =
   | { valid: false; reason: 'plan' | 'dependencies' }
@@ -97,10 +118,11 @@ function getRelativeCalendarDate(message: string, timeZone: string, now = new Da
   return undefined;
 }
 
-function resolveCalendarScope(
+export function resolveCalendarScope(
   message: string,
   arguments_: Record<string, unknown>,
   timeZone: string,
+  now = new Date(),
 ) {
   const resolved = { ...arguments_ };
   const adjustments: string[] = [];
@@ -109,8 +131,9 @@ function resolveCalendarScope(
     'this_week', 'this_weekend', 'next_week', 'last_week', 'this_month', 'last_month',
     'next_month', 'upcoming',
   ]);
-  const mentionedDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)]
+  const isoDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)]
     .map(([date]) => date);
+  const mentionedDates = isoDates.length > 0 ? isoDates : extractNamedCalendarDates(message);
 
   if ('requiresFullContent' in resolved) {
     delete resolved.requiresFullContent;
@@ -121,6 +144,8 @@ function resolveCalendarScope(
     adjustments.push('removed_gmail_only_argument:maxResults');
   }
 
+  const weekdayDate = resolveWeekdayCalendarDate(message, timeZone, now);
+  const relativeRange = getRelativeCalendarDateRange(message, timeZone, now);
   if (mentionedDates.length > 0) {
     if (resolved.startDate !== mentionedDates[0] || resolved.endDate !== mentionedDates[1]) {
       adjustments.push('replaced_planner_dates_with_user_dates');
@@ -129,6 +154,18 @@ function resolveCalendarScope(
     if (mentionedDates[1]) resolved.endDate = mentionedDates[1];
     else delete resolved.endDate;
     delete resolved.period;
+  } else if (weekdayDate) {
+    if (resolved.startDate !== weekdayDate || resolved.endDate !== weekdayDate) {
+      adjustments.push('resolved_weekday_in_requested_week_to_exact_date');
+    }
+    resolved.startDate = weekdayDate;
+    resolved.endDate = weekdayDate;
+    delete resolved.period;
+  } else if (relativeRange) {
+    resolved.startDate = relativeRange.startDate;
+    resolved.endDate = relativeRange.endDate;
+    delete resolved.period;
+    adjustments.push('resolved_relative_time_to_local_date_range');
   } else {
     if ('startDate' in resolved || 'endDate' in resolved) {
       delete resolved.startDate;
@@ -192,6 +229,54 @@ function resolveCalendarScope(
   return { arguments: resolved, adjustments };
 }
 
+export function resolveSchedulingScope(
+  message: string,
+  arguments_: Record<string, unknown>,
+  timeZone: string,
+  now = new Date(),
+) {
+  const resolved = { ...arguments_ };
+  const adjustments: string[] = [];
+  const weekdayDate = resolveWeekdayCalendarDate(message, timeZone, now);
+  if (weekdayDate) {
+    if (resolved.date !== weekdayDate || resolved.period !== undefined) {
+      adjustments.push('resolved_weekday_in_requested_week_to_exact_date');
+    }
+    resolved.date = weekdayDate;
+    delete resolved.period;
+  }
+  return { arguments: resolved, adjustments };
+}
+
+function extractNamedCalendarDates(message: string) {
+  const monthNumbers: Record<string, number> = {
+    jan: 1, january: 1,
+    feb: 2, february: 2,
+    mar: 3, march: 3,
+    apr: 4, april: 4,
+    may: 5,
+    jun: 6, june: 6,
+    jul: 7, july: 7,
+    aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10,
+    nov: 11, november: 11,
+    dec: 12, december: 12,
+  };
+  const matches = [...message.matchAll(
+    /\b(january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/gi,
+  )];
+  if (matches.length === 0) return [];
+  const sharedYear = matches.find(([, , , year]) => year)?.[3];
+  const defaultYear = sharedYear ? Number(sharedYear) : new Date().getFullYear();
+  return matches.slice(0, 2).map(([_, monthName, dayText, yearText]) => {
+    const month = monthNumbers[monthName!.toLowerCase()];
+    const day = Number(dayText);
+    const year = Number(yearText ?? defaultYear);
+    return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  });
+}
+
 function getExplicitTimeZone(message: string) {
   const labeled = /\b(?:time\s*zone|timezone)\s*(?:is|to|in|:)?\s*([^,.!?;]+)/i.exec(message);
   if (labeled?.[1]) {
@@ -232,14 +317,14 @@ async function resolveCalendarTimeZone(
       }, 'ai.calendar.timezone_preference.failed');
     }
   }
-  if (validIanaTimeZone(preference)) {
+  if (validIanaTimeZone(preference) && !(preference === 'UTC' && config.appTimeZone !== 'UTC')) {
     return {
       timeZone: preference,
       source: 'user_preference' as const,
       ...(preferenceError ? { preferenceError } : {}),
     };
   }
-  if (preference) {
+  if (preference && !(preference === 'UTC' && config.appTimeZone !== 'UTC')) {
     preferenceError = 'InvalidUserTimeZonePreference';
     logger.warn({
       userId,
@@ -292,11 +377,18 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
   logger.info({
     flowId,
     userId: request.userId,
+    provider: config.aiProvider,
+    model: configuredModel(),
     selectedToolCount: selectedTools.length,
     selectedToolNames: selectedTools.map(({ name }) => name),
   }, 'ai.tool.plan_validation.started');
   const validationStartedAt = process.hrtime.bigint();
-  const crossSourceTools = new Set(['calendar_lookup', 'gmail_search']);
+  const toolCallIds = new Map(selectedTools.map(({ name }) => [name, randomUUID()]));
+  const crossSourceTools = new Set([
+    'calendar_lookup',
+    'calendar_scheduling_lookup',
+    'gmail_search',
+  ]);
   const selectedToolNames = new Set(selectedTools.map(({ name }) => name));
   const removedDependencies: Array<{ tool: string; dependency: string }> = [];
   const calendarArgumentResolutions: Array<{
@@ -345,6 +437,12 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
           withResolvedTimeZone.arguments,
           calendarTimeZone?.timeZone ?? config.appTimeZone,
         )
+      : withResolvedTimeZone.name === 'calendar_scheduling_lookup'
+        ? resolveSchedulingScope(
+            request.message,
+            withResolvedTimeZone.arguments,
+            calendarTimeZone?.timeZone ?? config.appTimeZone,
+          )
       : undefined;
     const withResolvedArguments = calendarScope
       ? { ...withResolvedTimeZone, arguments: calendarScope.arguments }
@@ -397,17 +495,35 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
   if (!validation.valid) {
     logger.error({
       flowId,
-      userId: request.userId,
+      provider: config.aiProvider,
+      model: configuredModel(),
       validationReason: validation.reason,
       validationCode: validation.code,
       failedRule: validation.failedRule,
       invalidToolNames: validation.invalidToolNames,
+      toolCalls: validation.failures.map(({ tool, code, argumentIssues }) => ({
+        tool,
+        toolCallId: tool ? toolCallIds.get(tool) : undefined,
+        code,
+        ...(tool
+          ? summarizeToolArguments(
+              independentLookupPlan.find(({ name }) => name === tool)?.arguments ?? {},
+            )
+          : {}),
+        argumentIssues,
+      })),
     }, 'ai.tool.plan_validation.failed');
     await executionTrace?.record(executionId, {
       stage: 'tool_plan_validation',
       status: 'failed',
       durationMs: elapsedMs(validationStartedAt),
-      input: { rejectedPlan: selectedTools },
+      input: {
+        rejectedPlan: selectedTools.map(({ name, arguments: args, dependsOn }) => ({
+          name,
+          ...summarizeToolArguments(args),
+          ...(dependsOn ? { dependencies: dependsOn } : {}),
+        })),
+      },
       output: {
         status: 'rejected',
         reason: validation.reason,
@@ -416,7 +532,6 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
         explanation: validation.explanation,
         failures: validation.failures,
         invalidToolNames: validation.invalidToolNames,
-        rejectedPlan: selectedTools,
       },
     });
     return {
@@ -467,10 +582,20 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     stage: 'tool_plan_validation',
     status: validationFailures.length > 0 ? 'failed' : 'completed',
     durationMs: elapsedMs(validationStartedAt),
-    input: { proposedPlan: selectedTools },
+    input: {
+      proposedPlan: selectedTools.map(({ name, arguments: args, dependsOn }) => ({
+        name,
+        ...summarizeToolArguments(args),
+        ...(dependsOn ? { dependencies: dependsOn } : {}),
+      })),
+    },
     output: {
       status: validationFailures.length > 0 ? 'partially_validated' : 'validated',
-      plan: executionPlan,
+      plan: executionPlan.map(({ name, arguments: args, dependsOn }) => ({
+        name,
+        ...summarizeToolArguments(args),
+        ...(dependsOn ? { dependencies: dependsOn } : {}),
+      })),
       toolStatuses: toolValidationStates,
       failures: validationFailures,
       ...(removedDependencies.length > 0 ? { removedDependencies } : {}),
@@ -507,7 +632,9 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     await executionTrace?.record(executionId, {
       stage: `tool_validation:${tool.name}`,
       status: 'failed',
-      input: { arguments: independentLookupPlan.find(({ name }) => name === tool.name)?.arguments },
+      input: summarizeToolArguments(
+        independentLookupPlan.find(({ name }) => name === tool.name)?.arguments ?? {},
+      ),
       output: {
         tool: tool.name,
         validationStatus: 'invalid',
@@ -615,15 +742,20 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
       }
 
       const toolStartedAt = process.hrtime.bigint();
+      const toolCallId = toolCallIds.get(plannedTool.name);
       await executionTrace?.record(executionId, {
         stage: `tool:${plannedTool.name}`,
         status: 'started',
         input: { arguments: plannedTool.arguments, dependencies: plannedTool.dependsOn ?? [] },
+        metadata: { toolCallId, provider: config.aiProvider, model: configuredModel() },
       });
       logger.info({
         flowId,
         userId: request.userId,
+        provider: config.aiProvider,
+        model: configuredModel(),
         tool: plannedTool.name,
+        toolCallId,
         registryExecutionStarted: true,
         executionStartTimestamp: new Date().toISOString(),
         argumentKeys: Object.keys(plannedTool.arguments),
@@ -655,6 +787,21 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
               ...(raw.error ? { error: raw.error } : {}),
             }
           : { tool: plannedTool.name, success: true, data: raw };
+        if (
+          providerResult.success &&
+          (providerResult.tool === 'calendar_lookup' ||
+            providerResult.tool === 'calendar_scheduling_lookup')
+        ) {
+          const resultData = isRecord(providerResult.data) ? providerResult.data : {};
+          const resultQuery = isRecord(resultData.query) ? resultData.query : {};
+          providerResult = {
+            ...providerResult,
+            data: {
+              ...resultData,
+              query: { ...plannedTool.arguments, ...resultQuery },
+            },
+          };
+        }
       } catch (error) {
         executionErrorName = error instanceof Error ? error.name : 'UnknownError';
         const errorCode = typeof error === 'object' && error !== null &&
@@ -685,7 +832,10 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
       const resultLogFields = {
         flowId,
         userId: request.userId,
+        provider: config.aiProvider,
+        model: configuredModel(),
         tool: plannedTool.name,
+        toolCallId,
         executionEndTimestamp: new Date().toISOString(),
         durationMs,
         success: providerResult.success,
@@ -715,16 +865,26 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
         stage: `tool_feedback_received:${plannedTool.name}`,
         status: providerResult.success ? 'completed' : 'failed',
         durationMs,
-        input: { arguments: plannedTool.arguments },
-        output: raw,
+        input: { argumentNames: Object.keys(plannedTool.arguments) },
+        output: {
+          resultCount: recordCount,
+          sizeBytes,
+          success: providerResult.success,
+          ...(getSafeErrorCode(providerResult) ? { errorCode: getSafeErrorCode(providerResult) } : {}),
+        },
         ...(executionErrorName ? { error: executionErrorName } : {}),
-        metadata: { resultCount: recordCount, sizeBytes, providerResult },
+        metadata: { resultCount: recordCount, sizeBytes },
       });
       await executionTrace?.record(executionId, {
         stage: `tool:${plannedTool.name}`,
         status: providerResult.success ? 'completed' : 'failed',
         durationMs,
-        output: raw,
+        output: {
+          resultCount: recordCount,
+          sizeBytes,
+          success: providerResult.success,
+          ...(getSafeErrorCode(providerResult) ? { errorCode: getSafeErrorCode(providerResult) } : {}),
+        },
         ...(executionErrorName ? { error: executionErrorName } : {}),
         metadata: {
           resultCount: recordCount,

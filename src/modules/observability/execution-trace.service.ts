@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { and, desc, eq, gt, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { executionTraceEvents, executionTraces } from '../../db/schema.js';
@@ -32,8 +32,13 @@ export type ExecutionTraceEvent = {
 };
 
 const SECRET_KEY = /access[_-]?token|refresh[_-]?token|api[_-]?key|client[_-]?secret|password|passphrase|private[_-]?key|credential|authorization/i;
-const PRIVATE_CONTENT_KEY = /^(?:body|bodyText|rawBody|emailBody|snippet)$/i;
+const PRIVATE_CONTENT_KEY = /^(?:body|bodyText|rawBody|emailBody|snippet|message|originalQuestion|normalizedMessage|requestText|preferenceText)$/i;
 const TRACE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const userReferenceKey = randomBytes(32);
+
+export function createUserReference(userId: string) {
+  return createHmac('sha256', userReferenceKey).update(userId).digest('hex').slice(0, 16);
+}
 
 function safeTraceValue(value: unknown, key = '', depth = 0): unknown {
   if (SECRET_KEY.test(key)) return '[REDACTED]';
@@ -77,16 +82,22 @@ export class ExecutionTraceService {
     executionId: string;
     flowId: string;
     message: string;
+    userId?: string;
   }) {
     await db.insert(executionTraces).values({
       id: input.executionId,
       flowId: input.flowId,
-      requestText: safeTraceText(input.message),
+      requestText: `[OMITTED: incoming message length=${input.message.length}]`,
     });
     await this.record(input.executionId, {
       stage: 'request_received',
       status: 'completed',
       input: { message: input.message },
+      metadata: {
+        flowId: input.flowId,
+        turnId: input.executionId,
+        ...(input.userId ? { userRef: createUserReference(input.userId) } : {}),
+      },
     });
     this.traceCount += 1;
     if (this.traceCount % 100 === 0) {

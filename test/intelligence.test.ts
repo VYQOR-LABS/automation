@@ -92,6 +92,49 @@ test('classifies natural-language availability, calendar, email, memory, and dir
   }
 });
 
+test('classifies customer intent before selecting a lookup path', () => {
+  const cases = [
+    {
+      message: 'Is Wilfred free tomorrow at noon?',
+      customerIntent: 'availability_booking',
+    },
+    {
+      message: 'Hello, when were you supposed to submit the SafariMan project?',
+      customerIntent: 'information_lookup',
+    },
+    {
+      message: 'Hello VICO, how are you?',
+      customerIntent: 'general',
+    },
+    {
+      message: 'What price did we agree in the SafariMan contract?',
+      customerIntent: 'out_of_scope_sensitive',
+    },
+  ] as const;
+
+  for (const example of cases) {
+    const result = intelligence.understand(example.message);
+    assert.equal(result.customerIntent, example.customerIntent, example.message);
+    if (example.customerIntent === 'availability_booking') {
+      assert.equal(result.intent, 'calendar_availability');
+    }
+    if (example.customerIntent === 'out_of_scope_sensitive') {
+      assert.deepEqual(result.tools, []);
+      assert.equal(result.intent, 'direct_conversation');
+    }
+  }
+});
+
+test('routes project status questions to both sources and preserves the named project', () => {
+  const message = 'What is the status of the safariman project?';
+  const result = intelligence.understand(message);
+
+  assert.equal(result.customerIntent, 'information_lookup');
+  assert.equal(result.projectStatusRequest, true);
+  assert.equal(result.projectName, 'safariman');
+  assert.deepEqual(result.tools, ['gmail_search', 'calendar_lookup']);
+});
+
 test('extracts natural time phrases without treating them as people', () => {
   for (const expression of [
     'noon',
@@ -126,6 +169,21 @@ test('recognizes scheduling intent without requiring an explicit calendar keywor
   }
 });
 
+test('extracts noon and midnight as explicit booking times', () => {
+  for (const [message, expectedTime] of [
+    ['i want to book a session tomorrow noon', '12:00'],
+    ['Book a meeting tomorrow at noon', '12:00'],
+    ['Schedule an appointment tomorrow midday', '12:00'],
+    ['Book a session tomorrow at midnight', '00:00'],
+  ] as const) {
+    const result = intelligence.understand(message);
+
+    assert.equal(result.intent, 'calendar_scheduling', message);
+    assert.equal(result.booking?.dateExpression, 'tomorrow', message);
+    assert.equal(result.booking?.preferredTime, expectedTime, message);
+  }
+});
+
 test('asks for clarification when memory contains multiple people with the requested name', () => {
   const memory = [
     { factText: 'Wilfred Smith is a coworker.' },
@@ -143,6 +201,26 @@ test('asks for clarification when memory contains multiple people with the reque
 
   assert.equal(result.clarificationRequired, true);
   assert.match(result.clarification ?? '', /Wilfred Smith or Wilfred Jones/);
+});
+
+test('does not turn a prior Maryam memory into a name clarification for an unrelated cross-source request', () => {
+  const memory = [{
+    id: 'memory-maryam',
+    userId: 'user-1',
+    factText: 'Maryam is a client contact.',
+    memoryDomain: 'work' as const,
+    confidence: 0.9,
+    sourceType: 'conversation',
+    createdAt: new Date(0).toISOString(),
+  }];
+  const result = intelligence.understand(
+    'Find many client meeting requests in Gmail and compare them with my Calendar.',
+    memory,
+  );
+
+  assert.deepEqual(result.tools, ['gmail_search', 'calendar_lookup']);
+  assert.equal(result.clarificationRequired, false);
+  assert.doesNotMatch(result.clarification ?? '', /maryam|mariam|meryam/i);
 });
 
 test('recognizes future meeting scheduling based on historical calendar patterns', () => {
@@ -271,6 +349,79 @@ test('rejects unrelated recent messages for cross-source email and calendar ques
   assert.equal(ranked.find(({ value }) => value === messages[0])?.relevance, 'unrelated');
   assert.equal(ranked.find(({ value }) => value === messages[1])?.relevance, 'unrelated');
   assert.equal(ranked.find(({ value }) => value === messages[2])?.relevance, 'related_mention');
+});
+
+test('project status relevance accepts ordinary updates that lack meeting or deadline signals', () => {
+  const decision = intelligence.understand('What is the status of the safariman project?');
+  const update = interpretGmailMessage({
+    id: 'project-update',
+    subject: 'Safariman implementation progress',
+    body: 'The authentication work is complete and the interface is now in review.',
+  });
+  const [ranked] = intelligence.rankGmailResults(
+    [update],
+    decision,
+    ['safariman'],
+    ['safariman'],
+  );
+
+  assert.equal(ranked?.relevance, 'direct_match');
+  assert.ok(ranked?.score > 0);
+});
+
+test('keeps meeting requests and unanswered actionable conversations without interpretation metadata', () => {
+  const decision = intelligence.understand(
+    'Check my recent emails and calendar events. Find meeting requests and actionable client conversations.',
+  );
+  const meetingRequest = {
+    subject: 'Meeting next Thursday?',
+    body: 'Could we meet Thursday afternoon to discuss the project?',
+  };
+  const unansweredClientRequest = {
+    from: 'Client <client@example.test>',
+    subject: 'Revised proposal',
+    body: 'Could you send the revised proposal when you have a chance?',
+    conversation: { ownerRepliedAfterLatestIncoming: false },
+  };
+  const answeredClientRequest = {
+    ...unansweredClientRequest,
+    conversation: { ownerRepliedAfterLatestIncoming: true },
+  };
+
+  const ranked = intelligence.rankGmailResults(
+    [meetingRequest, unansweredClientRequest, answeredClientRequest],
+    decision,
+  );
+
+  assert.equal(ranked.find(({ value }) => value === meetingRequest)?.relevance, 'related_mention');
+  assert.equal(ranked.find(({ value }) => value === unansweredClientRequest)?.relevance, 'related_mention');
+  assert.equal(ranked.find(({ value }) => value === answeredClientRequest)?.relevance, 'unrelated');
+});
+
+test('ranks a body-only project meeting request above automated project notifications', () => {
+  const decision = intelligence.understand(
+    "Find the customer's meeting request in Gmail about the Safariman website project and check if I am available tomorrow at 10:00 AM.",
+  );
+  const clientRequest = interpretGmailMessage({
+    id: 'client-request',
+    from: 'Client <client@example.test>',
+    subject: 'Re: Catch-up',
+    body: 'I was hoping we could have a 30-minute session tomorrow at 10:00 AM to discuss the Safariman website project and next steps.',
+  });
+  const automatedNotification = interpretGmailMessage({
+    id: 'search-console',
+    from: 'Search Console <sc-noreply@google.com>',
+    subject: 'Safariman Search Console weekly report',
+    body: 'Your weekly Search Console performance report is ready for tomorrow at 10:00 AM.',
+  });
+
+  const ranked = intelligence.rankGmailResults(
+    [clientRequest, automatedNotification],
+    decision,
+  );
+
+  assert.equal(ranked.find(({ value }) => value === clientRequest)?.relevance, 'direct_match');
+  assert.equal(ranked.find(({ value }) => value === automatedNotification)?.relevance, 'unrelated');
 });
 
 test('ranks older direct business evidence above recent unrelated security notifications', () => {

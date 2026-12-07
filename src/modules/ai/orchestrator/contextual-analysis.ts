@@ -14,6 +14,9 @@ type ContextualFinding = {
   sender?: string;
   recipient?: string;
   subject?: string;
+  communicationType?: string;
+  meetingRequest?: boolean;
+  meetingRequestEvidence?: string[];
   topic?: string;
   organizer?: string;
   location?: string;
@@ -45,6 +48,10 @@ type ContextualFinding = {
     responseStatus?: string;
   };
   contentSummary?: string;
+  conversation?: {
+    messageCount?: number;
+    ownerRepliedAfterLatestIncoming?: boolean;
+  };
 };
 
 export type ContextualRelationship = {
@@ -63,6 +70,8 @@ export type ContextualAnalysis = {
   analyzedAt: string;
   timeZone: string;
   intent: string;
+  projectStatusRequest: boolean;
+  projectName?: string;
   relevantEntities: Array<{ name: string; kind: string }>;
   retrievalScope: Array<{
     tool: string;
@@ -331,6 +340,7 @@ function analyzeGmailMessage(
   const requestedAction = interpretation.requestedAction === true ||
     interpretation.expectsResponse === true;
   const received = isRecord(message.receivedAt) ? message.receivedAt : {};
+  const conversation = isRecord(message.conversation) ? message.conversation : {};
   const subject = string(message.subject);
   const summary = string(message.snippet) ?? string(message.body);
 
@@ -347,6 +357,15 @@ function analyzeGmailMessage(
     ...(string(message.from) ? { sender: string(message.from) } : {}),
     ...(string(message.to) ? { recipient: string(message.to) } : {}),
     ...(subject ? { subject, topic: subject } : {}),
+    ...(string(interpretation.communicationType)
+      ? { communicationType: string(interpretation.communicationType) }
+      : {}),
+    ...(typeof interpretation.meetingRequest === 'boolean'
+      ? { meetingRequest: interpretation.meetingRequest }
+      : {}),
+    ...(strings(interpretation.meetingRequestEvidence).length
+      ? { meetingRequestEvidence: strings(interpretation.meetingRequestEvidence) }
+      : {}),
     ...(string(received.local) ?? string(message.date)
       ? { receivedAt: string(received.local) ?? string(message.date) }
       : {}),
@@ -370,6 +389,19 @@ function analyzeGmailMessage(
       : 'not_marked_urgent',
     urgencyEvidence: strings(interpretation.urgencyEvidence),
     bodyTruncated: message.bodyTruncated === true,
+    ...(typeof conversation.ownerRepliedAfterLatestIncoming === 'boolean' ||
+      typeof conversation.messageCount === 'number'
+      ? {
+          conversation: {
+            ...(typeof conversation.messageCount === 'number'
+              ? { messageCount: conversation.messageCount }
+              : {}),
+            ...(typeof conversation.ownerRepliedAfterLatestIncoming === 'boolean'
+              ? { ownerRepliedAfterLatestIncoming: conversation.ownerRepliedAfterLatestIncoming }
+              : {}),
+          },
+        }
+      : {}),
     ...(summary ? { contentSummary: summary.slice(0, 240) } : {}),
   };
 }
@@ -447,12 +479,14 @@ export function createContextualAnalysis(
       failedQueryCount += typeof retrieval.failedQueryCount === 'number' ? retrieval.failedQueryCount : 0;
       const messages = Array.isArray(data.messages) ? data.messages.filter(isRecord) : [];
       const sourceRanking = getRanking(data);
-      const computedRanking: ReturnType<typeof getRanking> = intelligence.tools.includes('calendar_lookup')
+      const computedRanking: ReturnType<typeof getRanking> = intelligence.tools.some((tool) =>
+        tool === 'calendar_lookup' || tool === 'calendar_scheduling_lookup')
         ? getRanking({
         rankedMatches: intelligenceService.rankGmailResults(
           messages,
           intelligence,
           strings(retrieval.requestedTopics),
+          strings(retrieval.requestedEntities),
         ).map((candidate) => {
           const message = isRecord(candidate.value) ? candidate.value : {};
           const relevanceClassification = candidate.relevance === 'direct_match'
@@ -498,7 +532,19 @@ export function createContextualAnalysis(
       const query = isRecord(data.query) ? data.query : {};
       if (typeof query.timeZone === 'string') timeZone = query.timeZone;
       const events = Array.isArray(data.events) ? data.events.filter(isRecord) : [];
-      findings.push(...events.map((event) => analyzeCalendarEvent(event, timeZone)));
+      const projectName = normalizeMatchText(intelligence.projectName ?? '');
+      findings.push(...events
+        .map((event) => analyzeCalendarEvent(event, timeZone))
+        .filter((finding) => {
+          if (!intelligence.projectStatusRequest || !projectName) return true;
+          const eventText = normalizeMatchText([
+            finding.subject ?? '',
+            finding.contentSummary ?? '',
+            finding.organizer ?? '',
+            finding.location ?? '',
+          ].join(' '));
+          return eventText.includes(projectName);
+        }));
       retrievalScope.push({
         tool: result.tool,
         status: executionStates.find(({ tool }) => tool === result.tool)?.status ?? 'unknown',
@@ -574,6 +620,8 @@ export function createContextualAnalysis(
     analyzedAt: analyzedAt.toISOString(),
     timeZone,
     intent: inferredIntent,
+    projectStatusRequest: intelligence.projectStatusRequest,
+    ...(intelligence.projectName ? { projectName: intelligence.projectName } : {}),
     relevantEntities: [
       ...(intelligence.requestedPerson
         ? [{ name: intelligence.requestedPerson, kind: 'person' }]
@@ -598,38 +646,69 @@ export function createContextualAnalysis(
 }
 
 export function createContextualFallback(analysis: ContextualAnalysis) {
+  if (analysis.projectStatusRequest) {
+    const gmailScope = analysis.retrievalScope.find(({ tool }) => tool === 'gmail_search');
+    const calendarScope = analysis.retrievalScope.find(({ tool }) => tool === 'calendar_lookup');
+    const completeStatuses = new Set(['success', 'success_empty']);
+    const completeEmptyResults = gmailScope && calendarScope &&
+      completeStatuses.has(gmailScope.status) &&
+      completeStatuses.has(calendarScope.status) &&
+      analysis.findings.length === 0 &&
+      !analysis.completeness.partial;
+    if (completeEmptyResults) {
+      return "I can't help to answer that; no relevant emails and no calendar events came up. The team will reach out shortly with a clear response. Stay in touch.";
+    }
+    if (analysis.findings.length > 0) {
+      const details = analysis.findings.slice(0, 4).map((finding) => {
+        const source = finding.tool === 'gmail_search' ? 'Email' : 'Calendar';
+        const label = finding.subject ?? 'An untitled record';
+        const date = finding.receivedAt ?? finding.event?.localStart ?? finding.event?.start;
+        const content = finding.contentSummary
+          ? `: ${normalizeText(finding.contentSummary).slice(0, 280)}`
+          : '';
+        return `${source}: “${label}”${date ? ` (${date})` : ''}${content}`;
+      });
+      return `${details.join('\n\n')}\n\nFor more information, our team will reach out.`;
+    }
+    const emailFindings = analysis.findings.filter(({ tool }) => tool === 'gmail_search');
+    const calendarFindings = analysis.findings.filter(({ tool }) => tool === 'calendar_lookup');
+    return [
+      ...(gmailScope ? [describeCrossSourceResult(gmailScope, emailFindings)] : []),
+      ...(calendarScope ? [describeCrossSourceResult(calendarScope, calendarFindings)] : []),
+      "One or more lookups could not be completed, so I can't provide a grounded project update. The team will reach out shortly with a clear response.",
+    ].join(' ');
+  }
   if (analysis.scheduling) {
-    return createSchedulingFallback(analysis.scheduling, analysis.timeZone);
+    const schedulingResponse = createSchedulingFallback(analysis.scheduling, analysis.timeZone);
+    const gmailScope = analysis.retrievalScope.find(({ tool }) => tool === 'gmail_search');
+    if (!gmailScope) return schedulingResponse;
+
+    const emailFindings = analysis.findings.filter(({ tool }) => tool === 'gmail_search');
+    const failedStatuses = new Set([
+      'failed', 'authentication_required', 'unauthorized', 'invalid_arguments',
+    ]);
+    let emailSummary: string;
+    if (failedStatuses.has(gmailScope.status)) {
+      emailSummary = `I couldn't complete the Gmail retrieval${gmailScope.errorCode ? ` (${gmailScope.errorCode})` : ''}, so I couldn't confirm whether the customer's original meeting request is present.`;
+    } else if (emailFindings.length === 0) {
+      emailSummary = "I couldn't find the customer's original meeting request in your Gmail. However, I can check your availability using the details provided in this message.";
+    } else {
+      const candidates = emailFindings.slice(0, 5);
+      const senders = [...new Set(candidates.map(({ sender }) => sender).filter(Boolean))];
+      if (senders.length > 1) {
+        const descriptions = candidates.map(({ sender, subject }) =>
+          `${subject ? `“${subject}”` : 'an email'}${sender ? ` from ${sender}` : ''}`);
+        emailSummary = `I found multiple plausible customer meeting emails: ${descriptions.join('; ')}. Which customer or email did you mean?`;
+      } else {
+        const candidate = candidates[0]!;
+        emailSummary = `I found a plausible customer meeting request${candidate.sender ? ` from ${candidate.sender}` : ''}${candidate.subject ? `, “${candidate.subject}”` : ''}${candidate.receivedAt ? `, received ${candidate.receivedAt}` : ''}.`;
+      }
+    }
+    return `${emailSummary}\n\n${schedulingResponse}`;
   }
   const gmailScope = analysis.retrievalScope.find(({ tool }) => tool === 'gmail_search');
   const calendarScope = analysis.retrievalScope.find(({ tool }) => tool === 'calendar_lookup');
   if (gmailScope && calendarScope) {
-    const failedStatuses = new Set(['failed', 'authentication_required', 'unauthorized']);
-    const failedSources = [gmailScope, calendarScope].filter(({ status }) =>
-      failedStatuses.has(status));
-    if (failedSources.length > 0) {
-      const failures = failedSources.map(({ tool, errorCode }) => {
-        const source = tool === 'gmail_search' ? 'Gmail' : 'Calendar';
-        if (errorCode === 'INVALID_ARGUMENTS') return `${source} validation failed (${errorCode})`;
-        if (tool === 'gmail_search' && errorCode === 'GOOGLE_TOKEN_REFRESH_FAILED') {
-          return `Gmail: the Google connection needs attention (${errorCode})`;
-        }
-
-        return `${source}: the lookup could not be completed${errorCode ? ` (${errorCode})` : ''}`;
-      });
-      const availableSources = [gmailScope, calendarScope]
-        .filter(({ status }) => !failedStatuses.has(status))
-        .map(({ tool, retrievedCount }) => tool === 'gmail_search'
-          ? `Gmail returned ${retrievedCount} matching email${retrievedCount === 1 ? '' : 's'}`
-          : retrievedCount > 0
-            ? `Calendar events were retrieved (${retrievedCount})`
-            : 'Calendar lookup completed but found no events');
-      const prefix = availableSources.length === 0
-        ? "I couldn't complete any of the requested lookups: "
-        : "I couldn't determine a clear email-calendar connection because ";
-      return `${prefix}${failures.join(' and ')}.${availableSources.length ? ` ${availableSources.join('; ')}.` : ''}`;
-    }
-
     const relationship = analysis.relationships[0];
     if (relationship) {
       const preparation = analysis.findings.find(({ tool, sourceReference }) =>
@@ -644,18 +723,36 @@ export function createContextualFallback(analysis: ContextualAnalysis) {
       return `The closest upcoming matching event is “${relationship.calendarEventSubject}”${relationship.eventDate ? `, scheduled for ${relationship.eventDate}` : ''}. It is a ${relationship.classification} match to the email “${relationship.emailSubject}”${relationship.emailDate ? ` received ${relationship.emailDate}` : ''}. ${evidence}${preparationDetails}`;
     }
 
-    if (calendarScope.retrievedCount === 0) {
-      return `The Calendar lookup completed but returned no upcoming events, so I couldn't establish a clear email-calendar connection. ${gmailScope.retrievedCount === 0 ? 'No relevant email commitments were found either.' : 'The retrieved emails did not provide a confirmed calendar match.'}`;
-    }
-    if (gmailScope.retrievedCount === 0) {
-      return 'The Calendar lookup returned upcoming events, but no relevant email commitments were found to connect to them; no clear email-calendar connection can be established.';
-    }
-    return `I found ${gmailScope.retrievedCount} relevant email${gmailScope.retrievedCount === 1 ? '' : 's'} and ${calendarScope.retrievedCount} upcoming calendar event${calendarScope.retrievedCount === 1 ? '' : 's'}, but no clear connection is supported by the available evidence.`;
+    const emailFindings = analysis.findings.filter(({ tool }) => tool === 'gmail_search');
+    const calendarFindings = analysis.findings.filter(({ tool }) => tool === 'calendar_lookup');
+    const failedStatuses = new Set([
+      'failed', 'authentication_required', 'unauthorized', 'invalid_arguments',
+    ]);
+    const failedCount = [gmailScope, calendarScope]
+      .filter(({ status }) => failedStatuses.has(status)).length;
+    const partialCount = [gmailScope, calendarScope]
+      .filter(({ status }) => status === 'partial').length;
+    const noRelevantResults = emailFindings.length === 0 && calendarFindings.length === 0;
+    const conclusion = failedCount === 2
+      ? 'The investigation could not be completed because both requested sources failed.'
+      : failedCount === 1
+        ? 'No clear email-calendar connection or scheduling conclusion could be established because one requested source failed.'
+        : partialCount > 0
+          ? 'The retrieved information did not establish a reliable connection, and one or more lookups were incomplete.'
+        : noRelevantResults
+          ? 'Neither source contained relevant information, so no cross-source matches or scheduling conflicts could be established.'
+          : 'No reliable email-calendar connection was identified from the available evidence.';
+    return [
+      describeCrossSourceResult(gmailScope, emailFindings),
+      describeCrossSourceResult(calendarScope, calendarFindings),
+      `${conclusion} No clear connection was established between the sources.`,
+    ].join(' ');
   }
 
   if (analysis.findings.length === 0) {
     const failed = analysis.retrievalScope.find(({ status }) =>
-      status === 'failed' || status === 'authentication_required' || status === 'unauthorized');
+      status === 'failed' || status === 'authentication_required' ||
+      status === 'unauthorized' || status === 'invalid_arguments');
     return failed
       ? `I couldn't complete the ${failed.tool.replaceAll('_', ' ')} lookup.`
       : "I couldn't find matching information in the retrieved results.";
@@ -711,6 +808,68 @@ export function createContextualFallback(analysis: ContextualAnalysis) {
   return [opening, ...lines, incompleteness].filter(Boolean).join('\n\n');
 }
 
+function describeCrossSourceResult(
+  scope: ContextualAnalysis['retrievalScope'][number],
+  findings: ContextualFinding[],
+) {
+  const isGmail = scope.tool === 'gmail_search';
+  const source = isGmail ? 'Gmail' : 'Calendar';
+  const failedStatuses = new Set([
+    'failed', 'authentication_required', 'unauthorized', 'invalid_arguments',
+  ]);
+  if (failedStatuses.has(scope.status)) {
+    const reason = scope.status === 'invalid_arguments'
+      ? 'the lookup was not run because its arguments failed validation'
+      : scope.status === 'authentication_required'
+        ? 'the Google connection needs attention'
+        : scope.status === 'unauthorized'
+          ? 'the connected account does not have permission for this lookup'
+          : 'the lookup could not be completed';
+    return `${source}: ${reason}${scope.errorCode ? ` (${scope.errorCode})` : ''}.`;
+  }
+
+  const period = isGmail ? '' : describeCalendarPeriod(scope.query);
+  if (findings.length === 0) {
+    const incomplete = scope.status === 'partial'
+      ? ' Some retrieved items were available, but the lookup was incomplete.'
+      : '';
+    const rawCountNote = isGmail && scope.retrievedCount > 0
+      ? ` No relevant emails were found among ${scope.retrievedCount} retrieved message${scope.retrievedCount === 1 ? '' : 's'}.`
+      : '';
+    return isGmail
+      ? `Gmail: no relevant emails were found.${rawCountNote}${incomplete}`
+      : scope.retrievedCount > 0
+        ? `Calendar: no relevant events were found among ${scope.retrievedCount} retrieved event${scope.retrievedCount === 1 ? '' : 's'} ${period || 'in the requested period'}.${incomplete}`
+        : `Calendar: no events were found ${period || 'in the requested period'}.${incomplete}`;
+  }
+
+  const items = findings.slice(0, 3).map((finding) => {
+    const label = finding.subject ?? (isGmail ? 'Email without a subject' : 'Untitled event');
+    const date = isGmail
+      ? finding.receivedAt
+      : finding.event?.localStart ?? finding.event?.start;
+    return `“${label}”${date ? ` (${date})` : ''}`;
+  });
+  const more = findings.length > items.length ? `, and ${findings.length - items.length} more` : '';
+  const incomplete = scope.status === 'partial'
+    ? ' The lookup was incomplete, so these results may not be exhaustive.'
+    : '';
+  return `${source}: ${findings.length} relevant ${isGmail ? 'email' : 'calendar event'}${findings.length === 1 ? '' : 's'} found${period ? ` ${period}` : ''}: ${items.join(', ')}${more}.${incomplete}`;
+}
+
+function describeCalendarPeriod(query: unknown) {
+  if (!isRecord(query)) return '';
+  if (typeof query.startDate === 'string') {
+    const end = typeof query.endDate === 'string' && query.endDate !== query.startDate
+      ? ` through ${query.endDate}`
+      : '';
+    return `in the requested period (${query.startDate}${end})`;
+  }
+  return typeof query.period === 'string'
+    ? `in the requested ${query.period.replaceAll('_', ' ')} period`
+    : '';
+}
+
 function formatSchedulingDate(value: string) {
   const [year, month, day] = value.split('-').map(Number);
   return new Intl.DateTimeFormat('en', {
@@ -732,6 +891,7 @@ function formatSchedulingTime(value: string) {
 function createSchedulingFallback(data: Record<string, unknown>, timeZone: string) {
   const retrieval = isRecord(data.retrieval) ? data.retrieval : {};
   const period = isRecord(data.period) ? data.period : {};
+  const query = isRecord(data.query) ? data.query : {};
   const historicalStatus = retrieval.historicalStatus;
   const availabilityStatus = retrieval.availabilityStatus;
   const start = typeof period.start === 'string' ? period.start : undefined;
@@ -739,7 +899,10 @@ function createSchedulingFallback(data: Record<string, unknown>, timeZone: strin
   const periodText = start && end
     ? ` for ${formatSchedulingDate(start)} through ${formatSchedulingDate(end)}`
     : '';
-  const lines = [`I checked your calendar${periodText} (${timeZone}).`];
+  const availabilityFailed = availabilityStatus === 'failed';
+  const lines = [
+    `${availabilityFailed ? 'I attempted to check' : 'I checked'} your calendar${periodText} (${timeZone}).`,
+  ];
 
   if (historicalStatus === 'failed') {
     const error = isRecord(retrieval.historicalError) &&
@@ -787,9 +950,13 @@ function createSchedulingFallback(data: Record<string, unknown>, timeZone: strin
     return lines.join('\n\n');
   }
 
-  const duration = typeof data.observedDurationMinutes === 'number'
+  const observedDuration = typeof data.observedDurationMinutes === 'number'
     ? data.observedDurationMinutes
     : undefined;
+  const requestedDuration = typeof data.requestedDurationMinutes === 'number'
+    ? data.requestedDurationMinutes
+    : undefined;
+  const duration = requestedDuration ?? observedDuration;
   const durationEvidence = data.durationEvidence === 'repeated_pattern'
     ? 'a repeated historical pattern'
     : 'one historical meeting';
@@ -825,12 +992,35 @@ function createSchedulingFallback(data: Record<string, unknown>, timeZone: strin
     lines.push(`Your preferred time conflicts with existing commitments on ${conflictLines.join('; ')}.`);
   }
 
+  const preferredTime = typeof query.preferredTime === 'string'
+    ? query.preferredTime
+    : typeof data.preferredTime === 'string'
+      ? data.preferredTime
+      : undefined;
+  const preferredDate = typeof query.availabilityStartDate === 'string'
+    ? query.availabilityStartDate
+    : start;
+  if (preferredTime && preferredDate) {
+    const preferredConflict = conflicts.some((conflict) =>
+      conflict.date === preferredDate && conflict.preferredTime === preferredTime);
+    const preferredSlotAvailable = slots.some((slot) =>
+      slot.date === preferredDate && slot.time === preferredTime);
+    if (preferredConflict) {
+      lines.push(`The proposed time, ${formatSchedulingDate(preferredDate)} at ${formatSchedulingTime(preferredTime)}, conflicts with a recorded calendar event.`);
+    } else if (preferredSlotAvailable) {
+      lines.push(`The proposed time, ${formatSchedulingDate(preferredDate)} at ${formatSchedulingTime(preferredTime)}, has no recorded calendar conflict. This does not confirm the customer's availability.`);
+    }
+  }
+
   if (slots.length === 0) {
     lines.push(`I couldn't find a conflict-free slot matching your preference for a ${duration}-minute session in that period.`);
     return lines.join('\n\n');
   }
 
-  lines.push(`I used a ${duration}-minute duration from ${durationEvidence} (${durationSampleCount} occurrence${durationSampleCount === 1 ? '' : 's'}); candidate times below don't overlap recorded calendar events.`);
+  const durationSummary = requestedDuration !== undefined
+    ? `I used the requested ${duration}-minute duration`
+    : `I used a ${duration}-minute duration from ${durationEvidence} (${durationSampleCount} occurrence${durationSampleCount === 1 ? '' : 's'})`;
+  lines.push(`${durationSummary}; candidate times below don't overlap recorded calendar events.`);
   lines.push('Available options:');
   for (const slot of slots.slice(0, 5)) {
     if (typeof slot.date !== 'string' || typeof slot.time !== 'string') continue;

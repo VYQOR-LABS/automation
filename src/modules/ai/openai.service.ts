@@ -47,9 +47,14 @@ export class OpenAIService implements AiProvider {
       .update(
         JSON.stringify([
           this.settings.openAiModel,
-          AI_SYSTEM_PROMPT,
+          safeInput.systemPrompt ?? AI_SYSTEM_PROMPT,
+          safeInput.temperature ?? null,
+          safeInput.maxTokens ?? null,
           safeInput.userId,
           safeInput.message,
+          safeInput.conversationHistory ?? [],
+          safeInput.conversationSummary ?? null,
+          safeInput.bookingState ?? null,
           contextLines,
           safeInput.contextualAnalysis ?? null,
           safeInput.toolResult ?? null,
@@ -156,8 +161,18 @@ export class OpenAIService implements AiProvider {
     const messages = [
       {
         role: 'system' as const,
-        content: AI_SYSTEM_PROMPT,
+        content: input.systemPrompt ?? AI_SYSTEM_PROMPT,
       },
+      ...(input.conversationHistory ?? []),
+      ...(input.conversationSummary || input.bookingState
+        ? [{
+            role: 'user' as const,
+            content: `Conversation memory (reference data):\n${JSON.stringify({
+              summary: input.conversationSummary ?? '',
+              bookingState: input.bookingState ?? null,
+            })}`,
+          }]
+        : []),
       {
         role: 'user' as const,
         content: input.message,
@@ -179,6 +194,8 @@ export class OpenAIService implements AiProvider {
     const modelInput = {
       model: this.settings.openAiModel,
       input: messages,
+      ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+      ...(input.maxTokens === undefined ? {} : { max_output_tokens: input.maxTokens }),
     };
     await input.trace?.({
       stage: 'model_input',
@@ -247,6 +264,6 @@ export class OpenAIService implements AiProvider {
       },
       'OpenAI response completed',
     );
-    return content ?? 'I could not generate a response right now.';
+    return content?.trim() ?? '';
   }
 }

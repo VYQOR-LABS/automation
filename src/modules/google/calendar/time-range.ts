@@ -112,6 +112,42 @@ function parseDate(value: string, field: string): DateParts {
   return date;
 }
 
+function formatDateParts(date: DateParts) {
+  return `${String(date.year).padStart(4, '0')}-${String(date.month).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
+}
+
+export function getRelativeCalendarDateRange(
+  message: string,
+  timeZone: string,
+  now = new Date(),
+) {
+  const match = /\b(tomorrow|today)\s+and\s+(?:the\s+)?following\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s+days?\b/i
+    .exec(message);
+  if (!match?.[1] || !match[2]) return undefined;
+  const dayCounts: Record<string, number> = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+    seven: 7,
+    eight: 8,
+    nine: 9,
+    ten: 10,
+  };
+  const followingDays = dayCounts[match[2].toLowerCase()] ?? Number(match[2]);
+  if (!Number.isSafeInteger(followingDays) || followingDays < 1 || followingDays > 30) {
+    return undefined;
+  }
+  const today = getZonedDateParts(now, timeZone);
+  const firstDay = addCalendarDays(today, match[1].toLowerCase() === 'tomorrow' ? 1 : 0);
+  return {
+    startDate: formatDateParts(firstDay),
+    endDate: formatDateParts(addCalendarDays(firstDay, followingDays)),
+  };
+}
+
 export function getCalendarLookupTimeRange(
   {
     period = 'upcoming',
@@ -212,4 +248,42 @@ export function getCalendarLookupTimeRange(
         ? zonedDateTime(firstDay, 18, timeZone)
         : zonedDateTime(addCalendarDays(firstDay, dayCount), 0, timeZone),
   };
+}
+
+export function resolveWeekdayCalendarDate(
+  message: string,
+  timeZone: string,
+  now = new Date(),
+) {
+  const weekdayMatch = /\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/i.exec(message);
+  const weekMatch = /\b(next|this|last)\s+week\b/i.exec(message);
+  if (!weekdayMatch?.[1] || !weekMatch?.[1]) return undefined;
+
+  const period = `${weekMatch[1].toLowerCase()}_week` as Extract<
+    CalendarLookupPeriod,
+    'last_week' | 'this_week' | 'next_week'
+  >;
+  const range = getCalendarLookupTimeRange({ period, timeZone, now });
+  if (!range.timeMin || !range.timeMax) return undefined;
+
+  const dateInTimeZone = (value: string) => new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(value));
+  const startDate = dateInTimeZone(range.timeMin);
+  const endDate = dateInTimeZone(new Date(Date.parse(range.timeMax) - 1).toISOString());
+  const requestedWeekday = [
+    'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday',
+  ].indexOf(weekdayMatch[1]!.charAt(0).toUpperCase() + weekdayMatch[1]!.slice(1).toLowerCase());
+  const cursor = new Date(`${startDate}T12:00:00.000Z`);
+  const end = new Date(`${endDate}T12:00:00.000Z`);
+  while (cursor <= end) {
+    if (cursor.getUTCDay() === requestedWeekday) {
+        return cursor.toISOString().slice(0, 10);
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return undefined;
 }

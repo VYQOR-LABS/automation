@@ -3,6 +3,7 @@ import { config } from '../config.js';
 
 export const logger = pino({
   level: config.logLevel,
+  redact: { paths: ['userId', '*.userId'], censor: '[REDACTED]' },
   base: { service: config.appName },
   timestamp: pino.stdTimeFunctions.isoTime,
   transport: {

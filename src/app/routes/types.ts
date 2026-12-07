@@ -8,6 +8,7 @@ import type { MessagingService } from '../../modules/messaging/messaging.service
 import type { WhatsAppService } from '../../modules/whatsapp/whatsapp.service.js';
 import type { BookingConversationService } from '../../modules/whatsapp/booking-conversation.service.js';
 import type { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
+import type { ConversationMemoryService } from '../../modules/conversation/conversation-memory.service.js';
 
 export type GoogleAuthServiceContract = Pick<
   GoogleAuthService,
@@ -34,4 +35,5 @@ export type AppRouteContext = {
   toolRegistry: ToolRegistry;
   validationErrorResponse: Record<string, unknown>;
   executionTrace: ExecutionTraceService;
+  conversationMemoryService: Pick<ConversationMemoryService, 'prepareTurn' | 'saveTurn' | 'clear'>;
 };

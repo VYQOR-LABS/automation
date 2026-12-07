@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+node_modules
+dist
+coverage
+.drizzle
+npm-debug.log*
+Dockerfile*
+docker-compose*.yml
+docker-compose*.yaml

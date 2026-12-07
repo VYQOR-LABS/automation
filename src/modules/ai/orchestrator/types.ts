@@ -3,6 +3,10 @@ import type { ApprovalService } from '../../tools/approval.service.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import type { AiProvider, AiProviderInput } from '../provider.js';
 import type { ExecutionTraceService } from '../../observability/execution-trace.service.js';
+import type {
+  ConversationBookingState,
+  ConversationMessage,
+} from '../../conversation/types.js';
 
 export type OrchestratorRequest = {
   userId: string;
@@ -11,6 +15,10 @@ export type OrchestratorRequest = {
   executionTraceStarted?: boolean;
   phone?: string;
   flowId?: string;
+  conversationKey?: string;
+  conversationHistory?: ConversationMessage[];
+  conversationSummary?: string;
+  bookingState?: ConversationBookingState;
 };
 
 export type OrchestratorDependencies = {
@@ -19,6 +27,7 @@ export type OrchestratorDependencies = {
   approvalService: ApprovalService;
   aiProvider: AiProvider;
   resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
+  resolveOwnerName?: (userId: string) => Promise<string | undefined>;
   whatsappService?: { sendTextMessage(to: string, text: string): Promise<unknown> };
   executionTrace?: ExecutionTraceService;
 };

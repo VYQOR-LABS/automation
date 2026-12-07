@@ -16,6 +16,17 @@ export function sanitizeAiProviderInput(input: AiProviderInput): AiProviderInput
   return {
     ...input,
     message: redactProviderSecrets(input.message),
+    ...(input.conversationHistory
+      ? {
+          conversationHistory: input.conversationHistory.map(({ role, content }) => ({
+            role,
+            content: redactProviderSecrets(content),
+          })),
+        }
+      : {}),
+    ...(input.conversationSummary
+      ? { conversationSummary: redactProviderSecrets(input.conversationSummary) }
+      : {}),
     ...(input.context
       ? { context: input.context.map(redactProviderSecrets) }
       : {}),

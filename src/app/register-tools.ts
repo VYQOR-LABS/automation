@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { logger } from '../lib/logger.js';
 import { z } from 'zod';
 import { config } from '../config.js';
@@ -14,6 +15,10 @@ import type { CalendarService } from '../modules/google/calendar.service.js';
 import type { CalendarLookupPeriod } from '../modules/google/calendar/time-range.js';
 import type { GmailService } from '../modules/google/gmail.service.js';
 import { GoogleAuthError } from '../modules/google/google.service.js';
+import {
+  gmailSearchArgumentsSchema,
+  gmailSearchParameters,
+} from '../modules/google/gmail-search-schema.js';
 import { IntelligenceService } from '../modules/intelligence/intelligence.service.js';
 import { ToolRegistry } from '../modules/tools/tool-registry.js';
 import { googleFailure } from './routes/shared.js';
@@ -34,6 +39,20 @@ function getRequestedRecency(message: string) {
   return undefined;
 }
 
+function isCustomerMeetingEmailRequest(message: string) {
+  return /\b(?:meeting|appointment|session|discussion|call)\b/i.test(message) &&
+    /\b(?:email|gmail|inbox|message|customer|client|request|received|sent)\b/i.test(message);
+}
+
+function isGenericMeetingSearchTerm(value: string) {
+  return /\b(?:meeting|appointment|session|discussion|call|available|availability|schedule|scheduling|confirm|reschedule|client|customer|email|gmail|inbox|message|request|website|web site|project|remaining work|next steps|pending tasks|delivery|tomorrow|today|yesterday)\b/i
+    .test(value);
+}
+
+function quoteGmailTerm(value: string) {
+  return `"${value.replace(/["\\\r\n]/g, ' ').trim()}"`;
+}
+
 function createGmailSearchQueries(input: Record<string, unknown>) {
   const maxQueries = 8;
   const queries: string[] = [];
@@ -46,7 +65,9 @@ function createGmailSearchQueries(input: Record<string, unknown>) {
       ? /\bnewer_than:\d+[dmy]\b/i.exec(query)?.[0]
       : undefined)
     .find(Boolean);
-  const requestedRecency = getRequestedRecency(message) ?? plannerRecency;
+  const meetingEmailRequest = isCustomerMeetingEmailRequest(message);
+  const requestedRecency = getRequestedRecency(message) ?? plannerRecency ??
+    (meetingEmailRequest ? 'newer_than:180d' : undefined);
   const addQuery = (value: unknown) => {
     if (typeof value !== 'string') return;
     let query = value.trim().slice(0, 500);
@@ -73,10 +94,6 @@ function createGmailSearchQueries(input: Record<string, unknown>) {
       queries.push(query.slice(0, 500));
     }
   };
-  for (const query of searchQueries) {
-    addQuery(query);
-    if (queries.length >= maxQueries) return queries;
-  }
   const requestedTopics = Array.isArray(input.requestedTopics)
     ? input.requestedTopics.filter((topic): topic is string => typeof topic === 'string')
       .map((topic) => topic.trim())
@@ -88,10 +105,29 @@ function createGmailSearchQueries(input: Record<string, unknown>) {
       .map((entity) => entity.trim())
       .filter(Boolean)
       .slice(0, maxQueries)
-    : extracted.entities
+    : [];
+  if (meetingEmailRequest) {
+    const extractedEntities = extracted.entities
       .filter(({ kind }) => kind !== 'date' && kind !== 'location')
-      .map(({ resolved, original }) => resolved ?? original)
-      .slice(0, maxQueries);
+      .map(({ resolved, original }) => resolved ?? original);
+    const projectTerms = [...new Set([
+      ...requestedEntities,
+      ...requestedTopics,
+      ...extractedEntities,
+    ].filter((term) => term && !isGenericMeetingSearchTerm(term)))].slice(0, 5);
+    const projectGroup = projectTerms.length
+      ? `{${projectTerms.map(quoteGmailTerm).join(' ')}} `
+      : '';
+    addQuery(`in:anywhere ${projectGroup}{meeting appointment session discussion call}`);
+    addQuery(`in:anywhere ${projectGroup}{available availability propose schedule reschedule confirm}`);
+    if (projectGroup) {
+      addQuery(`in:anywhere ${projectGroup}{"remaining work" "next steps" "pending tasks" delivery}`);
+    }
+  }
+  for (const query of searchQueries) {
+    addQuery(query);
+    if (queries.length >= maxQueries) return queries;
+  }
   for (const topic of [...requestedTopics, ...requestedEntities]) {
     addQuery(`"${topic.replace(/["\\]/g, ' ')}"`);
     if (queries.length >= maxQueries) return queries;
@@ -129,7 +165,8 @@ function createGmailSearchQueries(input: Record<string, unknown>) {
 
 export function registerAppTools(
   calendarService: CalendarService,
-  gmailService: Pick<GmailService, 'listMessages' | 'getMessage'>,
+  gmailService: Pick<GmailService, 'listMessages' | 'getMessage'> &
+    Partial<Pick<GmailService, 'getThread'>>,
 ) {
   const toolRegistry = new ToolRegistry();
   toolRegistry.register({
@@ -277,6 +314,7 @@ export function registerAppTools(
             query: {
               period,
               timeZone,
+              ...(typeof input.q === 'string' ? { q: input.q } : {}),
               ...(startDate ? { startDate } : {}),
               ...(endDate ? { endDate } : {}),
             },
@@ -428,6 +466,7 @@ export function registerAppTools(
             ...(query ? { q: query, normalizedQ: normalizedQuery } : {}),
             timeZone,
             availabilityPeriod: period,
+            ...(typeof input.date === 'string' ? { date: input.date } : {}),
             historicalStartDate: '1970-01-01',
             historicalEndDate,
             availabilityStartDate: periodBounds.startDate,
@@ -454,28 +493,8 @@ export function registerAppTools(
     name: 'gmail_search',
     description: 'Search Gmail messages and retrieve full message content for relevant email candidates.',
     risk: 'low',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', maxLength: 500, description: 'Gmail search query. Prefer a concise query with relevant search operators.' },
-        searchQueries: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 8, description: 'Independent focused Gmail queries, with a separate query for each important topic when needed.' },
-        searchTerms: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8 },
-        requestedTopics: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8, description: 'User-requested subjects to use for relevance evaluation.' },
-        requestedEntities: { type: 'array', items: { type: 'string', maxLength: 100 }, maxItems: 8, description: 'Named people and organizations explicitly relevant to the request.' },
-        maxResults: { type: 'integer', minimum: 1, maximum: 10 },
-        requiresFullContent: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
-    validateInput: (input) => z.object({
-      query: z.string().max(500).optional(),
-      searchQueries: z.array(z.string().min(1).max(500)).max(8).optional(),
-      searchTerms: z.array(z.string().min(1).max(100)).max(8).optional(),
-      requestedTopics: z.array(z.string().min(1).max(100)).max(8).optional(),
-      requestedEntities: z.array(z.string().min(1).max(100)).max(8).optional(),
-      maxResults: z.number().int().min(1).max(10).optional(),
-      requiresFullContent: z.boolean().optional(),
-    }).strict().parse(input),
+    parameters: gmailSearchParameters,
+    validateInput: (input) => gmailSearchArgumentsSchema.parse(input),
     execute: async (input) => {
       try {
         const requestMessage = typeof input.message === 'string' ? input.message : '';
@@ -484,14 +503,19 @@ export function registerAppTools(
         const searchTerms = Array.isArray(input.searchTerms)
           ? input.searchTerms.filter((term): term is string => typeof term === 'string').slice(0, 8)
           : decision.searchTerms.slice(0, 8);
-        const requestedTopics = Array.isArray(input.requestedTopics)
-          ? input.requestedTopics.filter((topic): topic is string => typeof topic === 'string')
-          : [];
-        const requestedEntities = Array.isArray(input.requestedEntities)
-          ? input.requestedEntities.filter((entity): entity is string => typeof entity === 'string')
-          : decision.entities
+        const requestedTopics = [...new Set([
+          ...(Array.isArray(input.requestedTopics)
+            ? input.requestedTopics.filter((topic): topic is string => typeof topic === 'string')
+            : []),
+        ])].slice(0, 8);
+        const requestedEntities = [...new Set([
+          ...(Array.isArray(input.requestedEntities)
+            ? input.requestedEntities.filter((entity): entity is string => typeof entity === 'string')
+            : []),
+          ...decision.entities
             .filter(({ kind }) => kind !== 'date' && kind !== 'location')
-            .map(({ resolved, original }) => resolved ?? original);
+            .map(({ resolved, original }) => resolved ?? original),
+        ])].slice(0, 8);
         const queries = createGmailSearchQueries({
           ...input,
           searchTerms,
@@ -506,6 +530,11 @@ export function registerAppTools(
           flowId: input.flowId,
           tool: 'gmail_search',
           queryCount: queries.length,
+          queryFingerprints: queries.map((query) => ({
+            hash: createHash('sha256').update(query).digest('hex').slice(0, 16),
+            length: query.length,
+          })),
+          meetingRequestIntent: isCustomerMeetingEmailRequest(requestMessage),
           maxResults,
         }, 'ai.gmail.search.started');
         const searches = await Promise.allSettled(
@@ -554,8 +583,39 @@ export function registerAppTools(
           .filter((match): match is typeof match & { id: string } =>
             typeof match.id === 'string' && match.id.length > 0)
           .slice(0, maxCandidates);
-        const messageRetrievals = await Promise.allSettled(candidates.map(({ id }) =>
-          gmailService.getMessage(id)));
+        const messageRetrievals = await Promise.allSettled(candidates.map(async ({ id, threadId }) => {
+          if (!threadId || !gmailService.getThread) return gmailService.getMessage(id);
+          const conversationMessages = await gmailService.getThread(threadId);
+          const matchedMessage = conversationMessages.find((message) => message.id === id) ??
+            await gmailService.getMessage(id);
+          const orderedMessages = [...conversationMessages].sort((left, right) =>
+            Number(left.internalDate ?? 0) - Number(right.internalDate ?? 0));
+          const latestIncoming = [...orderedMessages].reverse().find((message) =>
+            !message.labelIds?.includes('SENT'));
+          const latestOwnerReply = [...orderedMessages].reverse().find((message) =>
+            message.labelIds?.includes('SENT'));
+          const latestIncomingTime = Number(latestIncoming?.internalDate);
+          const latestOwnerReplyTime = Number(latestOwnerReply?.internalDate);
+          const ownerRepliedAfterLatestIncoming = latestIncoming &&
+            Number.isFinite(latestIncomingTime)
+            ? Number.isFinite(latestOwnerReplyTime) &&
+              latestOwnerReplyTime > latestIncomingTime
+            : undefined;
+
+          return {
+            ...matchedMessage,
+            conversation: {
+              threadId,
+              messageCount: orderedMessages.length,
+              ...(latestIncoming?.id ? { latestIncomingMessageId: latestIncoming.id } : {}),
+              ...(ownerRepliedAfterLatestIncoming !== undefined
+                ? { ownerRepliedAfterLatestIncoming }
+                : {}),
+              messages: orderedMessages.slice(-10).map((message) =>
+                interpretGmailMessage(message)),
+            },
+          };
+        }));
         const rejectedRetrievals = messageRetrievals.filter(
           (result): result is PromiseRejectedResult => result.status === 'rejected',
         );
@@ -631,6 +691,21 @@ export function registerAppTools(
           };
         };
         const candidateRankings = distinctCandidates.map(toRankingRecord);
+        const relevanceDiagnostics = distinctCandidates.map(({ score, relevance, evidence }) => ({
+          score,
+          relevance,
+          ...(relevance === 'unrelated'
+            ? {
+                rejectionReason: evidence.some((item) =>
+                  item.includes('lacks a human-initiated meeting request'))
+                  ? 'missing_human_meeting_request'
+                  : evidence.some((item) =>
+                    item.includes('does not contain the requested project context'))
+                    ? 'missing_project_context'
+                    : 'insufficient_request_relevance',
+              }
+            : {}),
+        }));
         const partial = failedMessageCount > 0 || searchFailures.length > 0;
         const totalMs = Number(process.hrtime.bigint() - retrievalStartedAt) / 1_000_000;
         logger.info({
@@ -649,6 +724,9 @@ export function registerAppTools(
           interpretationDurationMs,
           totalMs,
           partial,
+          returnedCandidateCount: ranked.length,
+          rejectedCandidateCount: rejectedCount,
+          relevanceDiagnostics,
         }, 'ai.gmail.retrieval_interpreted');
         return {
           success: true,

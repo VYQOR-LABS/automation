@@ -1,7 +1,14 @@
+import type {
+  ConversationBookingState,
+  ConversationMessage,
+} from '../../conversation/types.js';
+
 export type AiProviderSettings = {
-  aiProvider: 'ollama' | 'openai';
+  aiProvider: 'ollama' | 'openai' | 'groq';
   openAiApiKey: string;
   openAiModel: string;
+  groqApiKey: string;
+  groqAiModel: string;
   ollamaBaseUrl: string;
   ollamaModel: string;
   ollamaNumCtx: number;
@@ -16,6 +23,7 @@ export type AiProviderToolExecutionState =
   | { tool: string; status: 'success'; resultCount: number }
   | { tool: string; status: 'success_empty'; resultCount: 0 }
   | { tool: string; status: 'partial'; resultCount: number; failedResultCount: number }
+  | { tool: string; status: 'invalid_arguments'; errorCode?: string }
   | { tool: string; status: 'authentication_required'; errorCode?: string }
   | { tool: string; status: 'unauthorized'; errorCode?: string }
   | { tool: string; status: 'failed'; errorCode?: string };
@@ -24,6 +32,12 @@ export type AiProviderInput = {
   flowId?: string;
   userId: string;
   message: string;
+  conversationHistory?: ConversationMessage[];
+  conversationSummary?: string;
+  bookingState?: ConversationBookingState;
+  systemPrompt?: string;
+  temperature?: number;
+  maxTokens?: number;
   trace?: (event: {
     stage: 'model_input' | 'model_output';
     model: string;

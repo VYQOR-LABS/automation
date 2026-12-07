@@ -118,6 +118,39 @@ test('calendar scheduling honors afternoon and 2 PM preferences and reports conf
     conflict.date === '2026-12-08' && conflict.event === 'Existing commitment'));
 });
 
+test('calendar conflict detection uses interval overlap and ignores free events', () => {
+  const result = analyzeCalendarSchedulingEvents(
+    [],
+    [{
+      id: 'busy',
+      summary: 'Existing commitment',
+      start: '2026-12-03T10:00:00Z',
+      end: '2026-12-03T11:00:00Z',
+      status: 'confirmed',
+    }, {
+      id: 'free',
+      summary: 'Free hold',
+      start: '2026-12-03T11:00:00Z',
+      end: '2026-12-03T12:00:00Z',
+      transparency: 'transparent',
+    }],
+    'UTC',
+    now,
+    'tomorrow',
+    { preferredTime: '10:30' },
+    30,
+    '2026-12-03',
+  );
+
+  assert.ok(result.conflicts.some((conflict) =>
+    conflict.date === '2026-12-03' && conflict.preferredTime === '10:30' &&
+    conflict.event === 'Existing commitment'));
+  assert.ok(result.candidateSlots.length > 0);
+  assert.ok(result.candidateSlots.every((slot) => slot.date === '2026-12-03'));
+  assert.ok(result.candidateSlots.every((slot) => slot.time !== '10:00' && slot.time !== '10:30'));
+  assert.ok(result.candidateSlots.some((slot) => slot.time === '11:30'));
+});
+
 test('calendar scheduling analysis requests duration when no historical duration is supported', () => {
   const result = analyzeCalendarSchedulingEvents(
     [{
@@ -132,8 +165,9 @@ test('calendar scheduling analysis requests duration when no historical duration
   );
 
   assert.equal(result.historicalEventCount, 1);
-  assert.deepEqual(result.candidateSlots, []);
-  assert.match(result.durationLimitation ?? '', /ask the user for duration/i);
+  assert.ok(result.candidateSlots.length > 0);
+  assert.ok(result.candidateSlots.every((slot) => slot.durationMinutes === 30));
+  assert.equal(result.durationLimitation, undefined);
 });
 
 test('scheduling query and natural-language time preferences normalize without losing intent', () => {
@@ -164,7 +198,7 @@ test('calendar scheduling analysis computes meeting times in the requested local
 
   assert.deepEqual(result.meetingTimeDistribution, [{ time: '08:00', count: 1 }]);
   assert.equal(result.durationEvidence, 'single_observation');
-  assert.ok(result.candidateSlots.some((slot) => slot.time === '08:00'));
+  assert.ok(result.candidateSlots.some((slot) => slot.time === '09:00'));
 });
 
 test('scheduling lookup retrieves history and next-week commitments independently', async () => {
@@ -390,5 +424,111 @@ test('scheduling lookup preserves next-week data when historical retrieval fails
   assert.equal(result.data.retrieval.availabilityStatus, 'completed');
   assert.equal(result.data.retrieval.partial, true);
   assert.equal(result.data.availabilityEventCount, 1);
-  assert.deepEqual(result.data.candidateSlots, []);
+  assert.ok(result.data.candidateSlots.length > 0);
+});
+
+test('scheduling fallback uses an explicitly requested duration when history has none', () => {
+  const data = {
+    query: {
+      timeZone: 'Africa/Nairobi',
+      availabilityStartDate: '2026-12-04',
+      preferredTime: '10:00',
+    },
+    retrieval: {
+      historicalStatus: 'completed',
+      availabilityStatus: 'completed',
+      partial: false,
+    },
+    period: {
+      start: '2026-12-04',
+      end: '2026-12-04',
+      timeZone: 'Africa/Nairobi',
+    },
+    historicalEventCount: 0,
+    requestedDurationMinutes: 30,
+    candidateSlots: [{
+      date: '2026-12-04',
+      time: '10:00',
+      durationMinutes: 30,
+    }],
+    conflicts: [],
+  };
+  const results = [{
+    tool: 'calendar_scheduling_lookup',
+    success: true,
+    data,
+  }];
+  const analysis = createContextualAnalysis(
+    'Check whether a 30-minute meeting is available on December 4 at 10 AM.',
+    results,
+    deriveToolExecutionStates(results),
+    now,
+  );
+  const response = createContextualFallback(analysis);
+
+  assert.match(response, /requested 30-minute duration/);
+  assert.match(response, /Friday, December 4, 2026 at 10:00 AM/);
+  assert.match(response, /has no recorded calendar conflict/);
+  assert.doesNotMatch(response, /How long should the session be/);
+  assert.doesNotMatch(response, /historical meeting/);
+});
+
+test('scheduling analysis calculates Nairobi business-hour slots for an empty Tuesday', () => {
+  const analysis = analyzeCalendarSchedulingEvents(
+    [],
+    [],
+    'Africa/Nairobi',
+    new Date('2026-12-07T06:00:00.000Z'),
+    'next_week',
+    {},
+    30,
+    '2026-12-15',
+  );
+
+  assert.ok(analysis.candidateSlots.length >= 2);
+  assert.ok(analysis.candidateSlots.every((slot) => slot.time >= '09:00' && slot.time < '17:00'));
+  assert.equal(analysis.candidateSlots[0]?.durationMinutes, 30);
+});
+
+test('scheduling analysis offers nearest free times when noon is busy', () => {
+  const analysis = analyzeCalendarSchedulingEvents(
+    [],
+    [{
+      id: 'busy-noon',
+      start: '2026-12-15T11:00:00+03:00',
+      end: '2026-12-15T13:00:00+03:00',
+      status: 'confirmed',
+    }],
+    'Africa/Nairobi',
+    new Date('2026-12-07T06:00:00.000Z'),
+    'next_week',
+    { preferredTime: '12:00' },
+    30,
+    '2026-12-15',
+  );
+
+  const times = analysis.candidateSlots.map((slot) => slot.time);
+  assert.doesNotMatch(times.join(','), /12:00/);
+  assert.ok(times.includes('13:30') || times.includes('13:00') || times.includes('10:30'));
+});
+
+test('all-day event makes the exact Tuesday unavailable', () => {
+  const analysis = analyzeCalendarSchedulingEvents(
+    [],
+    [{
+      id: 'all-day',
+      start: '2026-12-15',
+      end: '2026-12-16',
+      status: 'confirmed',
+    }],
+    'Africa/Nairobi',
+    new Date('2026-12-07T06:00:00.000Z'),
+    'next_week',
+    {},
+    30,
+    '2026-12-15',
+  );
+
+  assert.equal(analysis.candidateSlots.length, 0);
+  assert.equal(analysis.availabilityEventCount, 1);
 });

@@ -44,6 +44,27 @@ const bookingTimeWindows = {
   },
 } as const;
 
+const businessHours = {
+  days: [1, 2, 3, 4, 5] as const,
+  start: validClockTime(process.env.BUSINESS_HOURS_START, '09:00', 'BUSINESS_HOURS_START'),
+  end: validClockTime(process.env.BUSINESS_HOURS_END, '17:00', 'BUSINESS_HOURS_END'),
+  lunchStart: process.env.BUSINESS_LUNCH_START
+    ? validClockTime(process.env.BUSINESS_LUNCH_START, '13:00', 'BUSINESS_LUNCH_START')
+    : undefined,
+  lunchEnd: process.env.BUSINESS_LUNCH_END
+    ? validClockTime(process.env.BUSINESS_LUNCH_END, '14:00', 'BUSINESS_LUNCH_END')
+    : undefined,
+  bufferMinutes: positiveInteger(process.env.BUSINESS_BUFFER_MINUTES, 15, 'BUSINESS_BUFFER_MINUTES'),
+  defaultMeetingMinutes: positiveInteger(process.env.DEFAULT_MEETING_MINUTES, 30, 'DEFAULT_MEETING_MINUTES'),
+} as const;
+
+if (businessHours.start >= businessHours.end) {
+  throw new Error('BUSINESS_HOURS_END must be later than BUSINESS_HOURS_START.');
+}
+if (businessHours.lunchStart && businessHours.lunchEnd && businessHours.lunchStart >= businessHours.lunchEnd) {
+  throw new Error('BUSINESS_LUNCH_END must be later than BUSINESS_LUNCH_START.');
+}
+
 for (const [period, window] of Object.entries(bookingTimeWindows)) {
   if (window.start >= window.end) {
     throw new Error(`The configured ${period} booking time window must end after it starts.`);
@@ -60,12 +81,14 @@ function positiveInteger(value: string | undefined, defaultValue: number, name: 
 
 export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSettings {
   const aiProvider = env.AI_PROVIDER ?? 'ollama';
-  if (aiProvider !== 'ollama' && aiProvider !== 'openai') {
-    throw new Error('AI_PROVIDER must be either "ollama" or "openai".');
+  if (aiProvider !== 'ollama' && aiProvider !== 'openai' && aiProvider !== 'groq') {
+    throw new Error('AI_PROVIDER must be either "ollama", "openai", or "groq".');
   }
 
   const openAiApiKey = env.OPENAI_API_KEY ?? '';
   const openAiModel = env.OPENAI_MODEL ?? 'gpt-4o-mini';
+  const groqApiKey = env.GROQ_API_KEY ?? '';
+  const groqAiModel = env.GROQ_AI_MODEL ?? 'llama-3.3-70b-versatile';
   const ollamaBaseUrl = env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434';
   const ollamaModel = env.OLLAMA_MODEL ?? 'phi3';
   const ollamaNumCtx = aiProvider === 'ollama'
@@ -94,6 +117,13 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
     if (!openAiModel.trim()) {
       throw new Error('OPENAI_MODEL must not be empty when AI_PROVIDER=openai.');
     }
+  } else if (aiProvider === 'groq') {
+    if (!groqApiKey.trim()) {
+      throw new Error('GROQ_API_KEY is required when AI_PROVIDER=groq.');
+    }
+    if (!groqAiModel.trim()) {
+      throw new Error('GROQ_AI_MODEL must not be empty when AI_PROVIDER=groq.');
+    }
   } else {
     let parsedUrl: URL;
     try {
@@ -117,6 +147,8 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
     aiProvider,
     openAiApiKey,
     openAiModel,
+    groqApiKey,
+    groqAiModel,
     ollamaBaseUrl,
     ollamaModel,
     ollamaNumCtx,
@@ -136,10 +168,11 @@ export const config = {
     process.env.DATABASE_URL ?? 'postgresql://postgres:postgres@localhost:5432/vico_ai',
   redisHost: process.env.REDIS_HOST ?? '127.0.0.1',
   redisPort: Number(process.env.REDIS_PORT ?? 6379),
-  appName: process.env.APP_NAME ?? 'Vico AI',
+  appName: process.env.APP_NAME ?? 'vicoAI',
   appBaseUrl,
   appTimeZone,
   bookingTimeWindows,
+  businessHours,
   ...loadAiConfig(),
   embeddingModel: process.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
   whatsappApiVersion: process.env.WHATSAPP_API_VERSION ?? 'v25.0',

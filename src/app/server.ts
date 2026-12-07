@@ -187,7 +187,7 @@ export async function createHttpServer(): Promise<FastifyInstance> {
   app.register(swagger, {
     openapi: {
       info: {
-        title: 'Vico AI API',
+        title: 'vicoAI API',
         description:
           'HTTP API for Vico AI user profiles, messaging, WhatsApp integration, Google OAuth, and AI-assisted responses.',
         version: '1.0.0',

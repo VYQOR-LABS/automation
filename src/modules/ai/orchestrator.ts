@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { IntelligenceService } from '../intelligence/intelligence.service.js';
+import { createUserReference } from '../observability/execution-trace.service.js';
 import { executePlannedTools } from './orchestrator/tool-execution.js';
 import { finishDirect, generateSynthesis } from './orchestrator/response.js';
 import { planRequest } from './orchestrator/planning.js';
@@ -28,6 +29,7 @@ export class AiOrchestrator {
         executionId,
         flowId,
         message: request.message,
+        userId: request.userId,
       });
     }
     const executionStartedAt = process.hrtime.bigint();
@@ -41,8 +43,10 @@ export class AiOrchestrator {
             provider?: string;
             model?: string;
             response?: string;
+            sentByAi?: boolean;
             workflowStatus?: string;
             timings?: { totalMs?: number };
+            fallbackUsed?: boolean;
           }
         : {};
       await this.deps.executionTrace?.update(executionId, {
@@ -51,7 +55,7 @@ export class AiOrchestrator {
         tools: response.toolResults?.flatMap((tool) => tool.tool ? [tool.tool] : []) ??
           (response.toolResult?.tool ? [response.toolResult.tool] : []),
         model: response.model,
-        fallbackUsed: response.provider !== 'ollama' && response.provider !== 'openai',
+        fallbackUsed: response.fallbackUsed === true,
         finalResponse: response.response,
         durationMs: response.timings?.totalMs,
       });
@@ -62,6 +66,7 @@ export class AiOrchestrator {
           response: response.response,
           provider: response.provider,
           model: response.model,
+          sentByAi: response.sentByAi === true,
         },
       });
       return result;
@@ -119,11 +124,21 @@ export class AiOrchestrator {
         configuredProvider: config.aiProvider,
         configuredModel: config.aiProvider === 'ollama'
           ? config.ollamaModel
-          : config.openAiModel,
+          : config.aiProvider === 'groq'
+            ? config.groqAiModel
+            : config.openAiModel,
         providerInstance: this.deps.aiProvider.constructor.name,
       },
     });
-    logger.info({ flowId, userId: request.userId, messageLength: request.message.length, requestTimestamp: wallStartedAt, provider: this.deps.aiProvider.constructor.name }, 'ai.request.started');
+    logger.info({
+      flowId,
+      executionId,
+      userId: request.userId,
+      userRef: createUserReference(request.userId),
+      messageLength: request.message.length,
+      requestTimestamp: wallStartedAt,
+      provider: this.deps.aiProvider.constructor.name,
+    }, 'ai.request.started');
 
     let memoryMatches: OrchestratorState['memoryMatches'] = [];
     const memoryStartedAt = process.hrtime.bigint();
@@ -163,7 +178,9 @@ export class AiOrchestrator {
       request,
       flowId,
       memoryMatches,
+      memorySearchCompleted: config.features.memoryEnabled,
       toolList,
+      resolveOwnerName: this.deps.resolveOwnerName,
       context,
       flowStartedAt,
       timings,
@@ -182,6 +199,7 @@ export class AiOrchestrator {
     );
     logger.info({
       flowId,
+      executionId,
       userId: request.userId,
       action: planningDecision.action,
       confidence: planningDecision.confidence ?? null,
@@ -190,6 +208,15 @@ export class AiOrchestrator {
     }, 'ai.execution.decision');
 
     if (planningDecision.action === 'request_clarification') {
+      logger.info({
+        flowId,
+        executionId,
+        userId: request.userId,
+        intent: this.intelligence.understand(request.message).intent,
+        selectedToolNames: plannedTools.map(({ name }) => name),
+        clarificationRequested: true,
+        finalResponseCategory: 'clarification',
+      }, 'ai.response_generation.completed');
       return finishDirect(
         state,
         planningDecision.clarification ?? 'Could you provide more details?',
@@ -207,6 +234,15 @@ export class AiOrchestrator {
       planningDecision.action !== 'execute_multiple_tools' &&
       planningDecision.action !== 'require_approval'
     ) {
+      logger.info({
+        flowId,
+        executionId,
+        userId: request.userId,
+        intent: this.intelligence.understand(request.message).intent,
+        selectedToolNames: [],
+        clarificationRequested: true,
+        finalResponseCategory: 'clarification',
+      }, 'ai.response_generation.completed');
       return finishDirect(
         state,
         'I could not determine which information source you meant. Should I check your email or your calendar?',
@@ -255,6 +291,10 @@ export class AiOrchestrator {
         'I could not safely validate the requested lookup plan. Please rephrase your request.',
         'planner',
         'validation',
+        {
+          validationStatus: 'invalid',
+          error: { code: 'INVALID_ARGUMENTS', message: 'The calendar request arguments could not be validated.' },
+        },
       );
     }
 
@@ -278,6 +318,10 @@ export class AiOrchestrator {
           : 'I could not safely validate the requested lookup plan. Please rephrase your request.',
         'planner',
         'validation',
+        {
+          validationStatus: 'invalid',
+          error: { code: 'INVALID_ARGUMENTS', message: 'The calendar request arguments could not be validated.' },
+        },
       );
     }
 

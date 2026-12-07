@@ -14,11 +14,14 @@ import {
   parsePlanningJson,
 } from '../src/modules/ai/provider.js';
 import { OpenAIService } from '../src/modules/ai/openai.service.js';
+import { GroqService } from '../src/modules/ai/groq.service.js';
 
 const ollamaSettings: AiProviderSettings = {
   aiProvider: 'ollama',
   openAiApiKey: '',
   openAiModel: 'gpt-4o-mini',
+  groqApiKey: '',
+  groqAiModel: 'llama-3.3-70b-versatile',
   ollamaBaseUrl: 'http://127.0.0.1:11434',
   ollamaModel: 'phi3',
   ollamaNumCtx: 2048,
@@ -31,9 +34,17 @@ const ollamaSettings: AiProviderSettings = {
 
 test('uses Vico identity, tool-result evidence, and model-led tool selection instructions', () => {
   assert.match(AI_SYSTEM_PROMPT, /You are Vico/);
+  assert.match(AI_SYSTEM_PROMPT, /MR VYQOR LAB/);
+  assert.match(AI_SYSTEM_PROMPT, /VYQOR LABS team digital assistant powered by Vico AI/);
+  assert.match(AI_SYSTEM_PROMPT, /I'll ask the team shortly and they will get back to you/);
+  assert.match(AI_SYSTEM_PROMPT, /Wilfred will get back to you shortly/);
+  assert.match(AI_SYSTEM_PROMPT, /https:\/\/vyqor\.co\.ke/);
   assert.match(AI_SYSTEM_PROMPT, /A successful empty result means no matching records were found/);
   assert.match(AI_SYSTEM_PROMPT, /Never bypass backend security or approval controls/);
-  assert.match(AI_SYSTEM_PROMPT, /does not establish another person's availability/);
+  assert.match(
+    AI_SYSTEM_PROMPT,
+    /not another person's availability unless that person's calendar is separately connected and checked/,
+  );
 
   const prompt = createPlanningPrompt({
     userId: 'user-1',
@@ -87,6 +98,31 @@ test('normalizes a one-tool multiple-tool plan to a single-tool decision', () =>
   assert.equal(decision.tools?.length, 1);
   assert.equal(decision.tools?.[0]?.name, 'calendar_lookup');
   assert.equal(decision.tools?.[0]?.arguments.timeZone, 'UTC');
+});
+
+test('treats a blank legacy tool alias as omitted for a valid multiple-tool plan', () => {
+  const decision = parsePlanningJson(JSON.stringify({
+    action: 'execute_multiple_tools',
+    tool: '',
+    tools: [
+      { name: 'gmail_search', arguments: { searchQueries: ['meeting request'] } },
+      { name: 'calendar_lookup', arguments: { period: 'upcoming' } },
+    ],
+  }));
+
+  assert.equal(decision.action, 'execute_multiple_tools');
+  assert.equal(decision.tool, undefined);
+  assert.deepEqual(decision.tools?.map(({ name }) => name), [
+    'gmail_search',
+    'calendar_lookup',
+  ]);
+  assert.throws(
+    () => parsePlanningJson(JSON.stringify({
+      action: 'execute_tool',
+      tool: '',
+    })),
+    PlanningSchemaError,
+  );
 });
 
 test('validates missing optional fields and reports malformed planning fields', () => {
@@ -181,6 +217,10 @@ test('loads Ollama defaults and validates selected provider settings', () => {
     /OPENAI_API_KEY is required/,
   );
   assert.throws(
+    () => loadAiConfig({ AI_PROVIDER: 'groq' }),
+    /GROQ_API_KEY is required/,
+  );
+  assert.throws(
     () => loadAiConfig({ AI_PROVIDER: 'ollama', OLLAMA_BASE_URL: 'ftp://localhost' }),
     /OLLAMA_BASE_URL must be a valid HTTP\(S\) URL/,
   );
@@ -195,6 +235,27 @@ test('loads Ollama defaults and validates selected provider settings', () => {
       OLLAMA_NUM_CTX: 'invalid-but-unused',
     }).aiProvider,
     'openai',
+  );
+  assert.deepEqual(
+    loadAiConfig({
+      AI_PROVIDER: 'groq',
+      GROQ_API_KEY: 'test-groq-key',
+      GROQ_AI_MODEL: 'llama-3.1-8b-instant',
+    }),
+    {
+      ...ollamaSettings,
+      aiProvider: 'groq',
+      groqApiKey: 'test-groq-key',
+      groqAiModel: 'llama-3.1-8b-instant',
+    },
+  );
+  assert.throws(
+    () => loadAiConfig({
+      AI_PROVIDER: 'groq',
+      GROQ_API_KEY: 'test-groq-key',
+      GROQ_AI_MODEL: ' ',
+    }),
+    /GROQ_AI_MODEL must not be empty/,
   );
 });
 
@@ -212,6 +273,75 @@ test('selects only the configured provider', () => {
     () => createAiProvider({ ...ollamaSettings, aiProvider: 'openai' }),
     /OPENAI_API_KEY is required/,
   );
+  const groq = createAiProvider({
+    ...ollamaSettings,
+    aiProvider: 'groq',
+    groqApiKey: 'test-groq-key',
+  });
+  assert.ok(groq instanceof GroqService);
+  assert.throws(
+    () => createAiProvider({ ...ollamaSettings, aiProvider: 'groq' }),
+    /GROQ_API_KEY is required/,
+  );
+});
+
+test('sends Groq planning and reply requests through its OpenAI-compatible API', async (t) => {
+  const urls: string[] = [];
+  const authorizationHeaders: string[] = [];
+  const requestBodies: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    urls.push(String(input));
+    authorizationHeaders.push(new Headers(init?.headers).get('authorization') ?? '');
+    requestBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const isPlanning = requestBodies.at(-1)?.messages &&
+      JSON.stringify(requestBodies.at(-1)?.messages).includes('request planner');
+    return Response.json({
+      choices: [{
+        message: {
+          content: isPlanning
+            ? '{"action":"respond_directly"}'
+            : 'A helpful Groq response.',
+        },
+      }],
+    });
+  });
+
+  const provider = new GroqService({
+    ...ollamaSettings,
+    aiProvider: 'groq',
+    groqApiKey: 'test-groq-key',
+    groqAiModel: 'llama-3.1-8b-instant',
+  });
+  const planned = await provider.planRequest({
+    userId: 'user-1',
+    message: 'Hello',
+  });
+  const reply = await provider.generateReply({
+    userId: 'user-1',
+    message: 'What did I ask?',
+    context: ['Earlier note'],
+    contextualAnalysis: 'Derived context',
+    toolResult: { tool: 'calendar_lookup', success: true, data: { events: [] } },
+  });
+
+  assert.deepEqual(urls, [
+    'https://api.groq.com/openai/v1/chat/completions',
+    'https://api.groq.com/openai/v1/chat/completions',
+  ]);
+  assert.deepEqual(authorizationHeaders, ['Bearer test-groq-key', 'Bearer test-groq-key']);
+  assert.equal(planned.provider, 'groq');
+  assert.equal(planned.model, 'llama-3.1-8b-instant');
+  assert.deepEqual(planned.decision, { action: 'respond_directly' });
+  assert.deepEqual(reply, {
+    provider: 'groq',
+    model: 'llama-3.1-8b-instant',
+    content: 'A helpful Groq response.',
+  });
+  const replyMessages = requestBodies[1]?.messages as Array<{ role: string; content: string }>;
+  assert.equal(replyMessages[0]?.content, AI_SYSTEM_PROMPT);
+  assert.match(replyMessages[2]?.content ?? '', /Earlier note/);
+  assert.match(replyMessages[3]?.content ?? '', /Derived context/);
+  assert.match(replyMessages[4]?.content ?? '', /"calendar_lookup"/);
 });
 
 test('sends the original question, memory, and structured analysis to Ollama', async (t) => {

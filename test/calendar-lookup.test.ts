@@ -1,18 +1,62 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ZodError } from 'zod';
 import { buildApp } from '../src/app.js';
 import { registerAppTools } from '../src/app/register-tools.js';
 import {
   CalendarService,
   getCalendarLookupTimeRange,
+  getRelativeCalendarDateRange,
+  resolveWeekdayCalendarDate,
   type CalendarLookupOptions,
 } from '../src/modules/google/calendar.service.js';
+import {
+  resolveCalendarScope,
+  resolveSchedulingScope,
+} from '../src/modules/ai/orchestrator/tool-execution.js';
 import type { calendar_v3 } from 'googleapis';
 import { GoogleAuthError } from '../src/modules/google/google.service.js';
 import { getGoogleRequestUrl } from '../src/modules/google/google-api-logger.js';
 import { ApprovalService } from '../src/modules/tools/approval.service.js';
+import { gmailSearchParameters } from '../src/modules/google/gmail-search-schema.js';
+import { gmailSearchParameters } from '../src/modules/google/gmail-search-schema.js';
 
 const fixedNow = new Date('2026-11-20T12:00:00.000Z');
+const weekdayNowMonday = new Date('2026-12-07T06:00:00.000Z');
+const weekdayNowWednesday = new Date('2026-12-09T06:00:00.000Z');
+
+test('weekday in an explicit next week resolves to the same exact date on Monday and Wednesday', () => {
+  const message = 'Any slot next week Tuesday?';
+  assert.equal(
+    resolveWeekdayCalendarDate(message, 'Africa/Nairobi', weekdayNowMonday),
+    '2026-12-15',
+  );
+  assert.equal(
+    resolveWeekdayCalendarDate(message, 'Africa/Nairobi', weekdayNowWednesday),
+    '2026-12-15',
+  );
+});
+
+test('calendar argument resolution narrows the named weekday to its exact date', () => {
+  const message = 'Any slot next week Tuesday?';
+  assert.deepEqual(
+    resolveCalendarScope(message, {
+      period: 'next_week',
+      startDate: '2026-12-08',
+    }, 'Africa/Nairobi', weekdayNowMonday).arguments,
+    {
+      startDate: '2026-12-15',
+      endDate: '2026-12-15',
+    },
+  );
+  assert.deepEqual(
+    resolveSchedulingScope(message, {
+      period: 'next_week',
+      date: '2026-12-08',
+    }, 'Africa/Nairobi', weekdayNowMonday).arguments,
+    { date: '2026-12-15' },
+  );
+});
 
 test('Google API request URL is extracted from upstream errors', () => {
   assert.equal(
@@ -379,7 +423,11 @@ test('registered Gmail lookup validates arguments and keeps successful empty res
   });
 
   assert.throws(() => tools.validateInput('gmail_search', { query: 42 }));
+  assert.throws(() => tools.validateInput('gmail_search', { query: 'x'.repeat(501) }));
   assert.throws(() => tools.validateInput('gmail_search', { maxResults: 11 }));
+  assert.throws(() => tools.validateInput('gmail_search', { searchTerms: [''] }), (error: unknown) =>
+    error instanceof ZodError &&
+    error.issues.some((issue) => issue.path.join('.') === 'searchTerms.0'));
   const validated = tools.validateInput('gmail_search', {
     query: 'in:inbox today',
     maxResults: 3,
@@ -400,6 +448,111 @@ test('registered Gmail lookup validates arguments and keeps successful empty res
   assert.equal(result.tool, 'gmail_search');
   assert.deepEqual(result.data.messages, []);
   assert.equal(result.data.retrieval.messageCount, 0);
+
+  const gmailSchema = tools.list().find(({ name }) => name === 'gmail_search')?.parameters;
+  assert.ok(gmailSchema && typeof gmailSchema === 'object');
+  const schema = gmailSchema as {
+    properties?: {
+      searchTerms?: { items?: { minLength?: number } };
+      searchQueries?: { items?: { minLength?: number } };
+    };
+  };
+  assert.equal(schema.properties?.searchTerms?.items?.minLength, 1);
+  assert.equal(schema.properties?.searchQueries?.items?.minLength, 1);
+  assert.deepEqual(gmailSchema, gmailSearchParameters);
+  assert.doesNotThrow(() => tools.validateInput('gmail_search', {
+    searchQueries: ['meeting request'],
+    requestedTopics: ['meeting'],
+    maxResults: 10,
+    requiresFullContent: true,
+  }));
+  assert.deepEqual(gmailSchema, gmailSearchParameters);
+  assert.doesNotThrow(() => tools.validateInput('gmail_search', {
+    searchQueries: ['meeting request', 'unanswered client conversation'],
+    requestedTopics: ['meeting', 'client conversation'],
+    maxResults: 10,
+    requiresFullContent: true,
+  }));
+});
+
+test('Gmail search uses thread chronology to distinguish pending and answered messages', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const threadMessages = new Map([
+    ['thread-pending', [{
+      id: 'pending-message',
+      threadId: 'thread-pending',
+      internalDate: '1796200000000',
+      labelIds: [],
+      from: 'client@example.test',
+      subject: 'Meeting request',
+      body: 'Could we schedule a meeting tomorrow?',
+    }]],
+    ['thread-answered', [{
+      id: 'answered-message',
+      threadId: 'thread-answered',
+      internalDate: '1796200000000',
+      labelIds: [],
+      from: 'client@example.test',
+      subject: 'Meeting request',
+      body: 'Could we schedule a meeting tomorrow?',
+    }, {
+      id: 'owner-reply',
+      threadId: 'thread-answered',
+      internalDate: '1796201000000',
+      labelIds: ['SENT'],
+      from: 'owner@example.test',
+      subject: 'Re: Meeting request',
+      body: 'Tomorrow works for me.',
+    }]],
+  ]);
+  const tools = registerAppTools(calendar, {
+    listMessages: async () => [
+      { id: 'pending-message', threadId: 'thread-pending' },
+      { id: 'answered-message', threadId: 'thread-answered' },
+    ],
+    getMessage: async () => {
+      assert.fail('Thread search should retrieve each matching message from its thread.');
+    },
+    getThread: async (threadId) => threadMessages.get(threadId) ?? [],
+  });
+
+  const result = await tools.execute('gmail_search', {
+    query: 'subject:meeting',
+    message: 'Find client meeting requests that I have not answered.',
+  }) as {
+    data: {
+      messages: Array<{
+        id: string;
+        conversation?: { ownerRepliedAfterLatestIncoming?: boolean };
+      }>;
+    };
+  };
+  const repliesByMessage = new Map(result.data.messages.map((message) =>
+    [message.id, message.conversation?.ownerRepliedAfterLatestIncoming]));
+  assert.equal(repliesByMessage.get('pending-message'), false);
+  assert.equal(repliesByMessage.get('answered-message'), true);
+});
+
+test('calendar date ranges include the following days in the user timezone', () => {
+  const now = new Date('2026-12-01T21:00:00.000Z');
+  const range = getRelativeCalendarDateRange(
+    'tomorrow and the following three days',
+    'Africa/Nairobi',
+    now,
+  );
+  assert.ok(range);
+  assert.deepEqual(range, {
+    startDate: '2026-12-03',
+    endDate: '2026-12-06',
+  });
+  assert.deepEqual(getCalendarLookupTimeRange({
+    ...range,
+    timeZone: 'Africa/Nairobi',
+    now,
+  }), {
+    timeMin: '2026-12-02T21:00:00.000Z',
+    timeMax: '2026-12-06T21:00:00.000Z',
+  });
 });
 
 test('Gmail search preserves successfully retrieved messages when some full-message fetches fail', async () => {
@@ -515,6 +668,57 @@ test('Gmail lookup searches a named initiator, deduplicates threads, and returns
   assert.ok(result.data.rankedMatches.every((match) => !('data' in match)));
   const serializedLength = JSON.stringify(result).length;
   assert.ok(serializedLength < 10_000, `Serialized Gmail result is ${serializedLength} characters.`);
+});
+
+test('Gmail meeting search combines project and scheduling queries and rejects automated notices', async () => {
+  const calendar = createCalendarService(async () => ({ data: { items: [] } }));
+  const queries: string[] = [];
+  const tools = registerAppTools(calendar, {
+    listMessages: async (query) => {
+      queries.push(query);
+      return [
+        { id: 'client-request', threadId: 'client-thread' },
+        { id: 'search-console', threadId: 'search-console-thread' },
+      ];
+    },
+    getMessage: async (id) => id === 'client-request'
+      ? {
+          id,
+          threadId: 'client-thread',
+          from: 'Client <client@example.test>',
+          subject: 'Re: Catch-up',
+          internalDate: '1795200000000',
+          body: 'I was hoping we could have a 30-minute session tomorrow at 10:00 AM to discuss the Safariman website project and next steps.',
+        }
+      : {
+          id,
+          threadId: 'search-console-thread',
+          from: 'Search Console <sc-noreply@google.com>',
+          subject: 'Safariman Search Console weekly report',
+          internalDate: '1795200000000',
+          body: 'Your weekly Search Console performance report is ready for tomorrow at 10:00 AM.',
+        },
+  });
+  const result = await tools.execute('gmail_search', {
+    query: 'recent customer email',
+    maxResults: 5,
+    message: "Find the customer's meeting request in Gmail about the Safariman website project and check if I am available tomorrow at 10:00 AM.",
+  }) as {
+    success: boolean;
+    data: {
+      messages: Array<{ id?: string; subject?: string; interpretation?: { meetingRequest?: boolean } }>;
+      retrieval: { queryCount: number; candidateCount: number; rejectedCount: number };
+    };
+  };
+
+  assert.equal(result.success, true);
+  assert.ok(queries.length >= 3);
+  assert.ok(queries.some((query) => /safariman/i.test(query) && /meeting|session/i.test(query)));
+  assert.ok(queries.some((query) => /safariman/i.test(query) && /available|schedule|confirm/i.test(query)));
+  assert.equal(result.data.retrieval.candidateCount, 2);
+  assert.equal(result.data.retrieval.rejectedCount, 1);
+  assert.deepEqual(result.data.messages.map(({ id }) => id), ['client-request']);
+  assert.equal(result.data.messages[0]?.interpretation?.meetingRequest, true);
 });
 
 test('Gmail search expands complex topics independently, applies the requested date range, and rejects unrelated candidates', async () => {

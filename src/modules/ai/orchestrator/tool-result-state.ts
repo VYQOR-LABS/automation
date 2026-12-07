@@ -6,6 +6,7 @@ export type ToolExecutionState =
   | { tool: string; status: 'success'; resultCount: number }
   | { tool: string; status: 'success_empty'; resultCount: 0 }
   | { tool: string; status: 'partial'; resultCount: number; failedResultCount: number }
+  | { tool: string; status: 'invalid_arguments'; errorCode?: string }
   | { tool: string; status: 'authentication_required'; errorCode?: string }
   | { tool: string; status: 'unauthorized'; errorCode?: string }
   | { tool: string; status: 'failed'; errorCode?: string };
@@ -38,6 +39,9 @@ export function getToolExecutionState(result: ToolResult): ToolExecutionState {
       : undefined;
     const errorCode = error?.code;
     const code = errorCode?.toUpperCase() ?? '';
+    if (/INVALID_ARGUMENTS|INVALID_TOOL_ARGUMENTS/.test(code)) {
+      return { tool: result.tool, status: 'invalid_arguments', ...(errorCode ? { errorCode } : {}) };
+    }
     if (/AUTHENTICATION|NOT_CONNECTED|TOKEN_REFRESH|REFRESH_TOKEN|RECONNECT/.test(code)) {
       return { tool: result.tool, status: 'authentication_required', ...(errorCode ? { errorCode } : {}) };
     }

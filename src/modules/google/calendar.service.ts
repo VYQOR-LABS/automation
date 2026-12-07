@@ -7,7 +7,11 @@ import { GoogleAuthService } from './google.service.js';
 import { getCalendarLookupTimeRange } from './calendar/time-range.js';
 import type { CalendarLookupOptions } from './calendar/time-range.js';
 
-export { getCalendarLookupTimeRange } from './calendar/time-range.js';
+export {
+  getCalendarLookupTimeRange,
+  getRelativeCalendarDateRange,
+  resolveWeekdayCalendarDate,
+} from './calendar/time-range.js';
 export type { CalendarLookupOptions, CalendarLookupPeriod } from './calendar/time-range.js';
 
 type CalendarEventResult = {
@@ -21,6 +25,7 @@ type CalendarEventResult = {
   end?: string;
   location?: string;
   status?: string;
+  transparency?: string;
   organizer?: string;
   attendeeCount?: number;
   myResponseStatus?: string;
@@ -208,6 +213,7 @@ export class CalendarService {
             : {}),
           ...(event.location ? { location: event.location } : {}),
           ...(event.status ? { status: event.status } : {}),
+          ...(event.transparency ? { transparency: event.transparency } : {}),
           ...(event.recurringEventId ? { recurringEventId: event.recurringEventId } : {}),
           ...(event.originalStartTime?.dateTime || event.originalStartTime?.date
             ? { originalStartTime: event.originalStartTime.dateTime ?? event.originalStartTime.date! }

@@ -25,6 +25,7 @@ export type SchedulingEvent = {
   start?: string;
   end?: string;
   status?: string;
+  transparency?: string;
 };
 
 function localParts(value: Date, timeZone: string) {
@@ -208,7 +209,8 @@ export function analyzeCalendarSchedulingEvents(
   const lastDateExclusive = endDate.toISOString().slice(0, 10);
   const startDateValue = new Date(`${firstDate}T00:00:00.000Z`);
   const endDateValue = new Date(`${lastDateExclusive}T00:00:00.000Z`);
-  const conflictEvents = availabilityEvents.filter((event) => event.status !== 'cancelled')
+  const conflictEvents = availabilityEvents.filter((event) =>
+    event.status !== 'cancelled' && event.transparency !== 'transparent')
     .map((event) => ({ event, interval: eventInterval(event, timeZone) }))
     .filter((item): item is { event: SchedulingEvent; interval: { start: number; end: number } } =>
       Boolean(item.interval));
@@ -229,14 +231,17 @@ export function analyzeCalendarSchedulingEvents(
         end: configuredMinutes(config.bookingTimeWindows[preferences.dayPart].end),
       }
     : preferredMinute === undefined
-      ? { start: 8 * 60, end: 18 * 60 }
+      ? {
+          start: configuredMinutes(config.businessHours.start),
+          end: configuredMinutes(config.businessHours.end),
+        }
       : {
-          start: Math.max(6 * 60, preferredMinute - 2 * 60),
-          end: Math.min(22 * 60, preferredMinute + 2 * 60 + 30),
+          start: Math.max(configuredMinutes(config.businessHours.start), preferredMinute - 2 * 60),
+          end: Math.min(configuredMinutes(config.businessHours.end), preferredMinute + 2 * 60 + 30),
         };
 
-  const durationMinutes = requestedDurationMinutes ?? observedDurationMinutes;
-  if ((preferredMinutes.length > 0 || requestedDurationMinutes) && durationMinutes) {
+  const durationMinutes = requestedDurationMinutes ?? observedDurationMinutes ?? config.businessHours.defaultMeetingMinutes;
+  if (durationMinutes) {
     const starts = [...new Set([
       ...Array.from(
         { length: Math.ceil((dayPartBounds.end - dayPartBounds.start) / 30) },
@@ -250,12 +255,25 @@ export function analyzeCalendarSchedulingEvents(
       .sort((left, right) => left - right);
     for (let date = new Date(startDateValue); date < endDateValue; date.setUTCDate(date.getUTCDate() + 1)) {
       const dateString = date.toISOString().slice(0, 10);
+      const weekdayIndex = new Date(`${dateString}T12:00:00.000Z`).getUTCDay();
+      if (!config.businessHours.days.includes(weekdayIndex as 1 | 2 | 3 | 4 | 5)) continue;
       const weekday = new Intl.DateTimeFormat('en', { timeZone, weekday: 'short' })
         .format(zonedDateTime(dateString, 12 * 60, timeZone));
       for (const minuteOfDay of starts) {
         const start = zonedDateTime(dateString, minuteOfDay, timeZone);
         const end = start + durationMinutes * 60_000;
-        if (conflictEvents.some(({ interval }) => interval.start < end && interval.end > start)) {
+        const bufferedStart = start - config.businessHours.bufferMinutes * 60_000;
+        const bufferedEnd = end + config.businessHours.bufferMinutes * 60_000;
+        const lunchStart = config.businessHours.lunchStart
+          ? configuredMinutes(config.businessHours.lunchStart)
+          : undefined;
+        const lunchEnd = config.businessHours.lunchEnd
+          ? configuredMinutes(config.businessHours.lunchEnd)
+          : undefined;
+        const overlapsLunch = lunchStart !== undefined && lunchEnd !== undefined &&
+          minuteOfDay < lunchEnd && minuteOfDay + durationMinutes > lunchStart;
+        if (overlapsLunch || conflictEvents.some(({ interval }) =>
+          interval.start < bufferedEnd && interval.end > bufferedStart)) {
           continue;
         }
         candidateSlots.push({
@@ -326,8 +344,5 @@ export function analyzeCalendarSchedulingEvents(
     candidateSlots: candidateSlots.slice(0, 5),
     conflicts: preferredTimeConflicts,
     availabilityMeaning: 'No calendar event overlaps the proposed interval; participant availability and personal working hours were not checked.',
-    ...(observedDurationMinutes || requestedDurationMinutes ? {} : {
-      durationLimitation: 'No single historical meeting duration could be established; ask the user for duration before proposing a time.',
-    }),
   };
 }

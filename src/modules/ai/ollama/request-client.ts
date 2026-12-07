@@ -45,9 +45,14 @@ export class OllamaRequestClient {
       .update(
         JSON.stringify([
           this.settings.ollamaModel,
-          AI_SYSTEM_PROMPT,
+          safeInput.systemPrompt ?? AI_SYSTEM_PROMPT,
+          safeInput.temperature ?? null,
+          safeInput.maxTokens ?? null,
           safeInput.userId,
           safeInput.message,
+          safeInput.conversationHistory ?? [],
+          safeInput.conversationSummary ?? null,
+          safeInput.bookingState ?? null,
           contextLines,
           safeInput.contextualAnalysis ?? null,
           safeInput.toolResult ?? null,
@@ -239,7 +244,17 @@ export class OllamaRequestClient {
         ].join('\n')
       : undefined;
     const messages = [
-      { role: 'system', content: AI_SYSTEM_PROMPT },
+      { role: 'system', content: input.systemPrompt ?? AI_SYSTEM_PROMPT },
+      ...(input.conversationHistory ?? []),
+      ...(input.conversationSummary || input.bookingState
+        ? [{
+            role: 'user',
+            content: `Conversation memory (reference data):\n${JSON.stringify({
+              summary: input.conversationSummary ?? '',
+              bookingState: input.bookingState ?? null,
+            })}`,
+          }]
+        : []),
       { role: 'user', content: input.message },
       ...(contextLines.length
         ? [{
@@ -265,7 +280,8 @@ export class OllamaRequestClient {
       stream: false,
       options: {
         num_ctx: numCtx,
-        num_predict: this.settings.ollamaNumPredict,
+        num_predict: input.maxTokens ?? this.settings.ollamaNumPredict,
+        ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
       },
     };
     await input.trace?.({

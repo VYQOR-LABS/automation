@@ -125,6 +125,55 @@ test('Gmail read decodes the text/plain MIME part and returns message metadata',
   });
 });
 
+test('Gmail thread retrieval preserves SENT labels and message chronology', async (t) => {
+  const { gmailClient, service } = createGmailService();
+  let requestedThreadId: string | null | undefined;
+  t.mock.method(gmailClient.users.threads, 'get', async (params) => {
+    requestedThreadId = params.id;
+    return {
+      status: 200,
+      data: {
+        messages: [{
+          id: 'incoming',
+          threadId: 'thread-1',
+          internalDate: '1796200000000',
+          labelIds: ['INBOX'],
+          snippet: 'Can we meet?',
+          payload: {
+            headers: [
+              { name: 'From', value: 'client@example.com' },
+              { name: 'Subject', value: 'Meeting request' },
+            ],
+            mimeType: 'text/plain',
+            body: { data: Buffer.from('Can we meet?').toString('base64url') },
+          },
+        }, {
+          id: 'sent',
+          threadId: 'thread-1',
+          internalDate: '1796201000000',
+          labelIds: ['SENT'],
+          snippet: 'Tomorrow works.',
+          payload: {
+            headers: [
+              { name: 'From', value: 'owner@example.com' },
+              { name: 'Subject', value: 'Re: Meeting request' },
+            ],
+            mimeType: 'text/plain',
+            body: { data: Buffer.from('Tomorrow works.').toString('base64url') },
+          },
+        }],
+      },
+    };
+  });
+
+  const messages = await service.getThread('thread-1');
+  assert.equal(requestedThreadId, 'thread-1');
+  assert.deepEqual(messages.map(({ id, labelIds, body }) => ({ id, labelIds, body })), [
+    { id: 'incoming', labelIds: ['INBOX'], body: 'Can we meet?' },
+    { id: 'sent', labelIds: ['SENT'], body: 'Tomorrow works.' },
+  ]);
+});
+
 test('ordinary Gmail send submits a MIME-encoded message without approval', async (t) => {
   const { gmailClient, service } = createGmailService();
   let sentRaw: string | undefined;

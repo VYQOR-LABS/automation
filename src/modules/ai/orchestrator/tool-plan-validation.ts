@@ -45,6 +45,70 @@ const calendarPeriods = [
   'next_month', 'upcoming',
 ];
 
+function argumentType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) {
+    const itemTypes = [...new Set(value.map(argumentType))];
+    return `array<${itemTypes.join('|') || 'empty'}>`;
+  }
+  return typeof value;
+}
+
+function safeArgumentValue(value: unknown): unknown {
+  if (typeof value === 'string') return `[REDACTED:string length=${value.length}]`;
+  if (Array.isArray(value)) {
+    return {
+      type: 'array',
+      length: value.length,
+      itemTypes: [...new Set(value.map(argumentType))],
+    };
+  }
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'object') {
+    return { type: 'object', keys: Object.keys(value) };
+  }
+  return `[${typeof value}]`;
+}
+
+export function summarizeToolArguments(arguments_: Record<string, unknown>) {
+  return {
+    argumentKeys: Object.keys(arguments_),
+    argumentTypes: Object.fromEntries(
+      Object.entries(arguments_).map(([key, value]) => [key, argumentType(value)]),
+    ),
+    sanitizedArguments: Object.fromEntries(
+      Object.entries(arguments_).map(([key, value]) => [key, safeArgumentValue(value)]),
+    ),
+  };
+}
+
+function expectedFromIssue(issue: ZodError['issues'][number]) {
+  if ('expected' in issue && typeof issue.expected === 'string') return issue.expected;
+  if (issue.code === 'too_big' && 'maximum' in issue) {
+    return `At most ${issue.maximum} ${issue.origin === 'string' ? 'characters' : issue.origin} allowed.`;
+  }
+  if (issue.code === 'too_small' && 'minimum' in issue) {
+    return `At least ${issue.minimum} ${issue.origin === 'string' ? 'characters' : issue.origin} required.`;
+  }
+  if (issue.code === 'unrecognized_keys') return 'No additional properties are allowed.';
+  if (issue.code === 'invalid_value') return 'One of the registered values is required.';
+  return undefined;
+}
+
+function ruleFromIssue(issue: ZodError['issues'][number]) {
+  if (issue.code === 'too_big' && 'maximum' in issue) {
+    return `maximum_${issue.origin}:${issue.maximum}`;
+  }
+  if (issue.code === 'too_small' && 'minimum' in issue) {
+    return `minimum_${issue.origin}:${issue.minimum}`;
+  }
+  if (issue.code === 'invalid_type') return 'expected_type';
+  if (issue.code === 'invalid_value') return 'allowed_values';
+  if (issue.code === 'unrecognized_keys') return 'strict_object_keys';
+  if (issue.code === 'custom') return 'custom_validation';
+  return issue.code;
+}
+
 function getArgumentIssues(
   error: unknown,
   tool: string,
@@ -75,12 +139,15 @@ function getArgumentIssues(
                 : field === 'maxResults' || field === 'requiresFullContent'
                   ? 'Gmail-only argument; Calendar does not accept this field.'
                 : 'A registered Calendar lookup argument.'
-        : 'expected' in issue && typeof issue.expected === 'string'
-          ? issue.expected
-          : undefined;
+        : expectedFromIssue(issue);
       const value = field ? arguments_[field] : undefined;
       const isCalendar = tool === 'calendar_lookup';
-      const allowedValues = isCalendar && field === 'period' ? calendarPeriods : undefined;
+      const issueAllowedValues = 'values' in issue && Array.isArray(issue.values)
+        ? issue.values.map(String)
+        : undefined;
+      const allowedValues = isCalendar && field === 'period'
+        ? calendarPeriods
+        : issueAllowedValues;
       const validationRule = isCalendar
         ? field === 'period' ? 'supported_calendar_period'
           : field === 'timeZone' ? 'iana_timezone'
@@ -89,18 +156,14 @@ function getArgumentIssues(
                 : field === 'maxResults' || field === 'requiresFullContent'
                   ? 'source_specific_tool_argument'
                 : 'registered_calendar_argument'
-        : undefined;
-      const suppliedValue = !isCalendar || value === undefined
+        : ruleFromIssue(issue);
+      const suppliedValue = value === undefined
         ? undefined
-        : field === 'q'
-          ? typeof value === 'string' && value.length === 0 ? '' : '[redacted]'
-          : field === 'maxResults' && typeof value === 'number' && Number.isFinite(value)
-            ? value
-            : ['period', 'timeZone', 'startDate', 'endDate', 'requiresFullContent'].includes(field ?? '')
-            ? typeof value === 'string' && value.length > 100
-              ? `${value.slice(0, 100)}…`
-              : value
-            : '[redacted]';
+        : isCalendar && ['period', 'timeZone', 'startDate', 'endDate'].includes(field ?? '')
+          ? typeof value === 'string' && value.length > 100
+            ? `${value.slice(0, 100)}…`
+            : value
+          : safeArgumentValue(value);
 
       return {
         path,
@@ -155,10 +218,22 @@ export function validateToolPlan(options: ValidationOptions): ToolPlanValidation
   if (invalidToolNames.length > 0) {
     logger.error({
       flowId,
-      userId,
       validationReason: 'per_tool_invalid',
       invalidToolCount: invalidToolNames.length,
       invalidToolNames,
+      toolCalls: failures.map(({ tool: failedTool, code }) => {
+        const planned = selectedTools.find(({ name }) => name === failedTool);
+        return {
+          tool: failedTool,
+          code,
+          ...(planned ? summarizeToolArguments(planned.arguments) : {}),
+        };
+      }),
+      failures: failures.map(({ tool: failedTool, code, argumentIssues }) => ({
+        tool: failedTool,
+        code,
+        issues: argumentIssues,
+      })),
     }, 'ai.planning.validation_failed');
   }
 

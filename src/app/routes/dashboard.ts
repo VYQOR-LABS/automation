@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
+import { resolveWeekdayCalendarDate } from '../../modules/google/calendar/time-range.js';
 import type { AppRouteContext } from './types.js';
 
 const listQuerySchema = z.object({
@@ -20,8 +21,46 @@ const listQuerySchema = z.object({
 });
 
 const runBodySchema = z.object({
+  conversationKey: z.string().trim().min(1).max(255),
   message: z.string().trim().min(1).max(5000),
 }).strict();
+const conversationKeySchema = z.object({
+  conversationKey: z.string().trim().min(1).max(255),
+}).strict();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function getResolvedWeekdayDate(result: unknown, message: string) {
+  if (!isRecord(result)) return undefined;
+  const toolResults = Array.isArray(result.toolResults)
+    ? result.toolResults
+    : result.toolResult
+      ? [result.toolResult]
+      : [];
+  for (const toolResult of toolResults) {
+    if (!isRecord(toolResult) || toolResult.success !== true) continue;
+    if (toolResult.tool !== 'calendar_lookup' &&
+      toolResult.tool !== 'calendar_scheduling_lookup') continue;
+    const data = isRecord(toolResult.data) ? toolResult.data : {};
+    const query = isRecord(data.query) ? data.query : {};
+    const timeZone = typeof query.timeZone === 'string'
+      ? query.timeZone
+      : config.appTimeZone;
+    if (!resolveWeekdayCalendarDate(message, timeZone)) continue;
+    const date = typeof query.date === 'string'
+      ? query.date
+      : typeof query.startDate === 'string' && query.startDate === query.endDate
+        ? query.startDate
+        : typeof query.availabilityStartDate === 'string' &&
+            query.availabilityStartDate === query.availabilityEndDate
+          ? query.availabilityStartDate
+          : undefined;
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) return date;
+  }
+  return undefined;
+}
 
 async function authorizeDashboard(
   request: FastifyRequest,
@@ -42,14 +81,25 @@ export async function registerDashboardRoutes(
   api: FastifyInstance,
   context: AppRouteContext,
 ) {
-  const { executionTrace, aiOrchestrator, requireAppOwnerUserId, toolRegistry } = context;
+  const {
+    executionTrace,
+    aiOrchestrator,
+    requireAppOwnerUserId,
+    toolRegistry,
+    conversationMemoryService,
+  } = context;
   api.get('/api/dashboard/config', async (request, reply) => {
     if (!await authorizeDashboard(request, reply)) return;
+    reply.header('cache-control', 'no-store');
     return {
       environment: config.nodeEnv,
       app: config.appName,
       provider: config.aiProvider,
-      model: config.aiProvider === 'ollama' ? config.ollamaModel : config.openAiModel,
+      model: config.aiProvider === 'ollama'
+        ? config.ollamaModel
+        : config.aiProvider === 'groq'
+          ? config.groqAiModel
+          : config.openAiModel,
       tools: toolRegistry.list(),
       integrations: [
         {
@@ -183,13 +233,20 @@ export async function registerDashboardRoutes(
 
   api.post('/api/dashboard/run', async (request, reply) => {
     if (!await authorizeDashboard(request, reply)) return;
-    const { message } = runBodySchema.parse(request.body);
+    const { message, conversationKey } = runBodySchema.parse(request.body);
     const executionId = randomUUID();
     const userId = await requireAppOwnerUserId();
+    const conversation = await conversationMemoryService.prepareTurn(
+      userId,
+      conversationKey,
+      message,
+      config.appTimeZone,
+    );
     await executionTrace.start({
       executionId,
       flowId: executionId,
       message,
+      userId,
     });
     reply.code(202);
     void Promise.resolve().then(() => aiOrchestrator.process({
@@ -197,7 +254,25 @@ export async function registerDashboardRoutes(
       flowId: executionId,
       userId,
       message,
+      conversationKey,
+      conversationHistory: conversation.history,
+      conversationSummary: conversation.summary,
+      bookingState: conversation.bookingState,
       executionTraceStarted: true,
+    }).then(async (result) => {
+      if (!isRecord(result) || typeof result.response !== 'string') {
+        throw new Error('Conversation reply was not generated.');
+      }
+      const resolvedDate = getResolvedWeekdayDate(result, message);
+      await conversationMemoryService.saveTurn({
+        ownerUserId: userId,
+        conversationKey,
+        customerMessage: message,
+        assistantReply: result.response,
+        bookingState: resolvedDate
+          ? { ...conversation.bookingState, date: resolvedDate }
+          : conversation.bookingState,
+      });
     })).catch((error: unknown) => {
       logger.error({
         executionId,
@@ -205,5 +280,13 @@ export async function registerDashboardRoutes(
       }, 'dashboard.execution.failed');
     });
     return { executionId, status: 'accepted' };
+  });
+
+  api.delete('/api/dashboard/conversations/:conversationKey', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const { conversationKey } = conversationKeySchema.parse(request.params);
+    const userId = await requireAppOwnerUserId();
+    await conversationMemoryService.clear(userId, conversationKey);
+    return { conversationKey, cleared: true };
   });
 }
