@@ -1,17 +1,32 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/client.js';
-import { aiConversationMessages, aiConversations } from '../../db/schema.js';
+import {
+  aiConversationMessages,
+  aiConversations,
+  heldCustomerMessages,
+} from '../../db/schema.js';
 import { extractDurationMinutes } from '../ai/booking-fields.js';
+import {
+  detectCustomerIntents,
+  hasNonSchedulingCustomerIntent,
+} from '../intelligence/intelligence.service.js';
 import { resolveWeekdayCalendarDate } from '../google/calendar/time-range.js';
 import {
   EMPTY_CONVERSATION_BOOKING_STATE,
   type ConversationBookingState,
   type ConversationContext,
   type ConversationMessage,
+  type CustomerConversationContext,
 } from './types.js';
 
 const HISTORY_LIMIT = 20;
+
+export function customerConversationKey(senderPhone: string) {
+  const normalizedPhone = senderPhone.replace(/\D/g, '');
+  if (!normalizedPhone) throw new Error('Customer phone number must contain digits.');
+  return `whatsapp-customer:${normalizedPhone}`;
+}
 
 const bookingStateSchema = z.object({
   date: z.string().nullable(),
@@ -35,6 +50,35 @@ export type ConversationMemoryRepository = {
     bookingState: ConversationBookingState;
     summary: string;
   }): Promise<void>;
+  holdCustomerMessage?(input: {
+    id: string;
+    ownerUserId: string;
+    conversationKey: string;
+    customerMessage: string;
+    reason: string;
+    executionId: string;
+  }): Promise<void>;
+  listHeldCustomerMessages?(ownerUserId: string): Promise<Array<{
+    id: string;
+    conversationKey: string;
+    customerMessage: string;
+    reason: string;
+    executionId: string;
+    status: string;
+    retryCount: number;
+    createdAt: Date;
+  }>>;
+  getHeldCustomerMessage?(ownerUserId: string, id: string): Promise<{
+    id: string;
+    conversationKey: string;
+    customerMessage: string;
+    reason: string;
+    executionId: string;
+    status: string;
+    retryCount: number;
+  } | undefined>;
+  resolveHeldCustomerMessage?(ownerUserId: string, id: string): Promise<void>;
+  claimHeldCustomerMessage?(ownerUserId: string, id: string): Promise<boolean>;
   clear(ownerUserId: string, conversationKey: string): Promise<void>;
 };
 
@@ -119,6 +163,17 @@ function updateBookingState(
   now: Date,
   timeZone: string,
 ): ConversationBookingState {
+  const customerIntents = detectCustomerIntents(message);
+  const hasSchedulingIntent = customerIntents.some((intent) =>
+    intent === 'demo_or_meeting_request' || intent === 'availability_question');
+  const pendingBooking = previous.status === 'proposed' || previous.status === 'consented';
+  const shortSchedulingContinuation = pendingBooking &&
+    !hasNonSchedulingCustomerIntent(customerIntents) &&
+    message.trim().length <= 80 &&
+    /^(?:around\s+)?(?:at\s+)?(?:\d{1,2}(?::[0-5]\d)?(?:\s*[ap]\.?m\.?)?|tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|yes|yep|yeah|sure|that works)\b/i
+      .test(message.trim());
+  if (!hasSchedulingIntent && !shortSchedulingContinuation) return previous;
+
   const parsedDate = resolveWeekdayCalendarDate(message, timeZone, now) ??
     parseDate(message, localDate(now, timeZone));
   const parsedTime = parseTime(message, previous.time);
@@ -195,6 +250,73 @@ export class ConversationMemoryService {
       summary: summarizeBookingState(bookingState) || stored?.summary || '',
       bookingState,
     };
+  }
+
+  async prepareCustomerTurn(
+    ownerUserId: string,
+    conversationKey: string,
+  ): Promise<CustomerConversationContext> {
+    const stored = await this.repository.load(ownerUserId, conversationKey);
+    return {
+      history: stored?.history.slice(-HISTORY_LIMIT) ?? [],
+      summary: stored?.summary ?? '',
+    };
+  }
+
+  async saveCustomerTurn(input: {
+    ownerUserId: string;
+    conversationKey: string;
+    customerMessage: string;
+    assistantReply: string;
+  }) {
+    const stored = await this.repository.load(input.ownerUserId, input.conversationKey);
+    await this.repository.saveTurn({
+      ...input,
+      bookingState: EMPTY_CONVERSATION_BOOKING_STATE,
+      summary: stored?.summary ?? '',
+    });
+  }
+
+  holdCustomerMessage(input: {
+    id: string;
+    ownerUserId: string;
+    conversationKey: string;
+    customerMessage: string;
+    reason: string;
+    executionId: string;
+  }) {
+    if (!this.repository.holdCustomerMessage) {
+      throw new Error('Held-message persistence is not configured.');
+    }
+    return this.repository.holdCustomerMessage(input);
+  }
+
+  listHeldCustomerMessages(ownerUserId: string) {
+    if (!this.repository.listHeldCustomerMessages) {
+      throw new Error('Held-message listing is not configured.');
+    }
+    return this.repository.listHeldCustomerMessages(ownerUserId);
+  }
+
+  getHeldCustomerMessage(ownerUserId: string, id: string) {
+    if (!this.repository.getHeldCustomerMessage) {
+      throw new Error('Held-message lookup is not configured.');
+    }
+    return this.repository.getHeldCustomerMessage(ownerUserId, id);
+  }
+
+  resolveHeldCustomerMessage(ownerUserId: string, id: string) {
+    if (!this.repository.resolveHeldCustomerMessage) {
+      throw new Error('Held-message resolution is not configured.');
+    }
+    return this.repository.resolveHeldCustomerMessage(ownerUserId, id);
+  }
+
+  claimHeldCustomerMessage(ownerUserId: string, id: string) {
+    if (!this.repository.claimHeldCustomerMessage) {
+      throw new Error('Held-message retry is not configured.');
+    }
+    return this.repository.claimHeldCustomerMessage(ownerUserId, id);
   }
 
   async saveTurn(input: {
@@ -304,5 +426,99 @@ export class PostgresConversationMemoryRepository implements ConversationMemoryR
         eq(aiConversations.ownerUserId, ownerUserId),
         eq(aiConversations.conversationKey, conversationKey),
       ));
+  }
+
+  async holdCustomerMessage(input: {
+    id: string;
+    ownerUserId: string;
+    conversationKey: string;
+    customerMessage: string;
+    reason: string;
+    executionId: string;
+  }) {
+    await db.insert(heldCustomerMessages)
+      .values({
+        ...input,
+        status: 'held_for_human_reply',
+      })
+      .onConflictDoUpdate({
+        target: heldCustomerMessages.id,
+        set: {
+          reason: input.reason,
+          executionId: input.executionId,
+          status: 'held_for_human_reply',
+          retryCount: sql`${heldCustomerMessages.retryCount} + 1`,
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  listHeldCustomerMessages(ownerUserId: string) {
+    return db.select({
+      id: heldCustomerMessages.id,
+      conversationKey: heldCustomerMessages.conversationKey,
+      customerMessage: heldCustomerMessages.customerMessage,
+      reason: heldCustomerMessages.reason,
+      executionId: heldCustomerMessages.executionId,
+      status: heldCustomerMessages.status,
+      retryCount: heldCustomerMessages.retryCount,
+      createdAt: heldCustomerMessages.createdAt,
+    })
+      .from(heldCustomerMessages)
+      .where(and(
+        eq(heldCustomerMessages.ownerUserId, ownerUserId),
+        eq(heldCustomerMessages.status, 'held_for_human_reply'),
+      ))
+      .orderBy(desc(heldCustomerMessages.createdAt))
+      .limit(50);
+  }
+
+  async getHeldCustomerMessage(ownerUserId: string, id: string) {
+    const [message] = await db.select({
+      id: heldCustomerMessages.id,
+      conversationKey: heldCustomerMessages.conversationKey,
+      customerMessage: heldCustomerMessages.customerMessage,
+      reason: heldCustomerMessages.reason,
+      executionId: heldCustomerMessages.executionId,
+      status: heldCustomerMessages.status,
+      retryCount: heldCustomerMessages.retryCount,
+    })
+      .from(heldCustomerMessages)
+      .where(and(
+        eq(heldCustomerMessages.ownerUserId, ownerUserId),
+        eq(heldCustomerMessages.id, id),
+        eq(heldCustomerMessages.status, 'held_for_human_reply'),
+      ))
+      .limit(1);
+    return message;
+  }
+
+  async resolveHeldCustomerMessage(ownerUserId: string, id: string) {
+    await db.update(heldCustomerMessages)
+      .set({
+        status: 'resolved',
+        updatedAt: new Date(),
+      })
+      .where(and(
+        eq(heldCustomerMessages.ownerUserId, ownerUserId),
+        eq(heldCustomerMessages.id, id),
+        eq(heldCustomerMessages.status, 'held_for_human_reply'),
+      ));
+  }
+
+  async claimHeldCustomerMessage(ownerUserId: string, id: string) {
+    const [claimed] = await db.update(heldCustomerMessages)
+      .set({
+        status: 'retrying',
+        retryCount: sql`${heldCustomerMessages.retryCount} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(and(
+        eq(heldCustomerMessages.ownerUserId, ownerUserId),
+        eq(heldCustomerMessages.id, id),
+        eq(heldCustomerMessages.status, 'held_for_human_reply'),
+      ))
+      .returning({ id: heldCustomerMessages.id });
+    return Boolean(claimed);
   }
 }

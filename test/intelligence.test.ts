@@ -125,6 +125,67 @@ test('classifies customer intent before selecting a lookup path', () => {
   }
 });
 
+test('detects multiple customer intents while keeping payment follow-ups out of Calendar', () => {
+  const payment = intelligence.understand('Wilfred are you there? I sent the payment yesterday');
+  assert.deepEqual(payment.customerIntents, [
+    'greeting_or_presence_check',
+    'payment_or_invoice_follow_up',
+  ]);
+  assert.deepEqual(payment.tools, []);
+
+  const multiIntent = intelligence.understand(
+    'I am switching to your POS. How much is it per month, and can someone show me a demo?',
+  );
+  assert.ok(multiIntent.customerIntents.includes('sales_enquiry'));
+  assert.ok(multiIntent.customerIntents.includes('pricing_question'));
+  assert.ok(multiIntent.customerIntents.includes('demo_or_meeting_request'));
+});
+
+test('does not classify a general product or service question as Calendar availability', () => {
+  for (const message of [
+    'What do you sell?',
+    'Do you work with pharmacies?',
+    'Do you develop websites as well?',
+  ]) {
+    const result = intelligence.understand(message);
+    assert.deepEqual(result.tools, [], message);
+    assert.notEqual(result.intent, 'calendar_availability', message);
+  }
+});
+
+test('classifies a composite customer message across payment, support, expansion, visit, and contact intents', () => {
+  const result = intelligence.understand(
+    "Hi, it's a customer from a hardware shop. I paid the deposit last week Friday through M-Pesa but haven't received a receipt or confirmation. The system keeps logging me out during a sale and I lost two customers today. I'm thinking of adding a second shop, how much would it cost, and can someone come physically to set it up? I'm free Thursday morning or Friday, but not Saturday. Please call me on my other number [REDACTED].",
+  );
+
+  for (const intent of [
+    'payment_or_invoice_follow_up',
+    'existing_client_support',
+    'complaint',
+    'sales_enquiry',
+    'pricing_question',
+    'demo_or_meeting_request',
+    'availability_question',
+    'contact_request',
+  ]) {
+    assert.ok(result.customerIntents.includes(intent), `missing intent: ${intent}`);
+  }
+  assert.notEqual(result.customerIntent, 'out_of_scope_sensitive');
+});
+
+test('does not suppress ordinary customer payment and quote enquiries as sensitive requests', () => {
+  for (const message of [
+    'I paid the deposit last Friday but have not received a receipt.',
+    'How much would it cost to add another shop?',
+  ]) {
+    assert.notEqual(
+      intelligence.understand(message).customerIntent,
+      'out_of_scope_sensitive',
+      message,
+    );
+  }
+});
+
 test('routes project status questions to both sources and preserves the named project', () => {
   const message = 'What is the status of the safariman project?';
   const result = intelligence.understand(message);
@@ -266,6 +327,15 @@ test('recognizes Gmail spelling variations and payment search terms', () => {
   assert.deepEqual(result.tools, ['gmail_search']);
   assert.ok(result.normalizedMessage.includes('payment'));
   assert.ok(result.searchTerms.includes('payment'));
+});
+
+test('does not search Gmail for preferred contact channels in a consultation request', () => {
+  const result = intelligence.understand(
+    'Can your team arrange a consultation next week? I am generally available after 4 PM, and I prefer receiving the initial communication through email or WhatsApp.',
+  );
+
+  assert.equal(result.intent, 'calendar_scheduling');
+  assert.deepEqual(result.tools, ['calendar_scheduling_lookup']);
 });
 
 test('extracts a requested person for message-content search without relying on sender identity', () => {

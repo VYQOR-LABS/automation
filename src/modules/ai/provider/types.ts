@@ -5,9 +5,14 @@ import type {
 
 export type AiProviderSettings = {
   aiProvider: 'ollama' | 'openai' | 'groq';
+  backupAiProvider?: 'ollama' | 'openai' | 'groq';
+  backupAiApiKey?: string;
+  backupAiModel?: string;
+  backupAiBaseUrl?: string;
   openAiApiKey: string;
   openAiModel: string;
   groqApiKey: string;
+  groqApiKeys?: string[];
   groqAiModel: string;
   ollamaBaseUrl: string;
   ollamaModel: string;
@@ -39,7 +44,7 @@ export type AiProviderInput = {
   temperature?: number;
   maxTokens?: number;
   trace?: (event: {
-    stage: 'model_input' | 'model_output';
+    stage: 'model_input' | 'model_output' | 'model_call';
     model: string;
     input?: unknown;
     output?: unknown;
@@ -47,6 +52,7 @@ export type AiProviderInput = {
     metadata?: Record<string, unknown>;
   }) => Promise<void> | void;
   context?: string[];
+  organizationalKnowledge?: string[];
   contextualAnalysis?: string;
   planningHints?: string[];
   availableTools?: Array<{
@@ -110,6 +116,9 @@ export type AiPlanningResponse = {
 };
 
 export interface AiProvider {
+  backupProvider?: AiProvider;
+  backupModel?: string;
+  backupHost?: string;
   planRequest(input: AiProviderInput): Promise<AiPlanningResponse>;
   generateReply(input: AiProviderInput): Promise<AiProviderResponse>;
 }

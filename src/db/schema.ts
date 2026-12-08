@@ -1,6 +1,8 @@
 import {
   boolean,
   bigserial,
+  index,
+  integer,
   jsonb,
   numeric,
   pgEnum,
@@ -108,6 +110,22 @@ export const aiConversationMessages = pgTable('ai_conversation_messages', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const heldCustomerMessages = pgTable('held_customer_messages', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  conversationKey: varchar('conversation_key', { length: 255 }).notNull(),
+  customerMessage: text('customer_message').notNull(),
+  reason: text('reason').notNull(),
+  executionId: uuid('execution_id').notNull(),
+  status: varchar('status', { length: 32 }).notNull().default('held_for_human_reply'),
+  retryCount: integer('retry_count').notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index('held_customer_messages_owner_status_created_idx')
+    .on(table.ownerUserId, table.status, table.createdAt),
+]);
+
 export const whatsappProcessedMessages = pgTable('whatsapp_processed_messages', {
   id: uuid('id').primaryKey().defaultRandom(),
   ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
@@ -120,6 +138,16 @@ export const whatsappProcessedMessages = pgTable('whatsapp_processed_messages', 
   uniqueIndex('whatsapp_processed_messages_owner_sender_external_uidx')
     .on(table.ownerUserId, table.senderPhone, table.externalMessageId),
 ]);
+
+export const simulatedActions = pgTable('simulated_actions', {
+  id: uuid('id').primaryKey(),
+  actionType: varchar('action_type', { length: 64 }).notNull(),
+  resourceId: varchar('resource_id', { length: 255 }),
+  conversationKey: varchar('conversation_key', { length: 255 }),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  simulatedResult: jsonb('simulated_result').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const messages = pgTable('messages', {
   id: uuid('id').primaryKey().defaultRandom(),

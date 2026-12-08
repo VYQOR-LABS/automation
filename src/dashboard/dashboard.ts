@@ -37,6 +37,15 @@ type DashboardConfig = {
   integrations: Array<{ name: string; configured: boolean; detail: string }>;
 };
 
+type HeldCustomerMessage = {
+  id: string;
+  conversationKey: string;
+  customerMessage: string;
+  reason: string;
+  executionId: string;
+  retryCount: number;
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -55,6 +64,7 @@ let token = sessionStorage.getItem('vico-dashboard-token') ?? '';
 let currentExecution: Execution | undefined;
 let dashboardConfig: DashboardConfig | undefined;
 let activeView = 'playground';
+let heldMessagePoll: ReturnType<typeof setInterval> | undefined;
 
 function json(value: unknown) {
   return JSON.stringify(value, null, 2);
@@ -107,6 +117,56 @@ function showConnected(config: DashboardConfig) {
   providerStatus.title = `Configured AI provider: ${config.provider}; model: ${config.model}`;
   providerStatus.setAttribute('aria-label', providerStatus.title);
   renderView(activeView);
+  void refreshHeldMessages();
+  if (heldMessagePoll) clearInterval(heldMessagePoll);
+  heldMessagePoll = setInterval(() => void refreshHeldMessages(), 60_000);
+}
+
+async function refreshHeldMessages() {
+  const alert = document.getElementById('held-alert');
+  const container = document.getElementById('held-messages');
+  const count = document.getElementById('held-count');
+  if (!alert || !container || !count || !token) return;
+  try {
+    const result = await api<{ heldMessages: HeldCustomerMessage[] }>(
+      '/api/dashboard/held-messages',
+    );
+    container.replaceChildren();
+    count.textContent = `${result.heldMessages.length} waiting`;
+    alert.classList.toggle('hidden', result.heldMessages.length === 0);
+    result.heldMessages.forEach((held) => {
+      const item = element('div', undefined, 'held-message');
+      const title = element('strong', `Held · ${held.conversationKey}`);
+      const message = element('pre', held.customerMessage);
+      const reason = element('p', held.reason);
+      const retry = element('button', 'Retry with AI', 'button primary fixed');
+      retry.type = 'button';
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        try {
+          const run = await api<{ executionId: string }>(
+            `/api/dashboard/held-messages/${encodeURIComponent(held.id)}/retry`,
+            { method: 'POST' },
+          );
+          await followExecution(run.executionId);
+          await refreshHeldMessages();
+        } catch (error) {
+          reason.textContent = error instanceof Error ? error.message : 'Retry failed.';
+          retry.disabled = false;
+        }
+      });
+      item.append(title, message, reason, retry);
+      container.append(item);
+    });
+  } catch (error) {
+    alert.classList.remove('hidden');
+    count.textContent = 'Alert unavailable';
+    container.replaceChildren(element(
+      'p',
+      error instanceof Error ? error.message : 'Could not load held messages.',
+      'status error',
+    ));
+  }
 }
 
 async function connect(value: string) {

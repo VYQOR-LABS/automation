@@ -138,6 +138,7 @@ function setup(options: {
     repository,
     calendar,
     approval: { evaluate: async () => ({ approved: true }) },
+    composeReply: async ({ draftResponse }) => draftResponse,
     resolveUserTimeZone: async () => options.timeZone ?? 'Africa/Nairobi',
     now: options.nowProvider ?? (() => options.now ?? NOW),
     expirationMs: options.expirationMs,
@@ -421,6 +422,21 @@ test('an unrelated question does not become a booking topic or erase pending det
   assert.equal(repository.get()!.offeredSlots.length, before.offeredSlots.length);
 });
 
+test('a payment follow-up bypasses an active booking conversation without changing its date', async () => {
+  const { service, repository, calendar } = setup();
+  await send(service, initialBooking);
+  const before = repository.get()!;
+  const priorCalendarLookups = calendar.listCalls.length;
+
+  const result = await send(service, 'Wilfred are you there? I sent the payment yesterday');
+
+  assert.equal(result.handled, false);
+  assert.equal(result.pending, true);
+  assert.equal(repository.get()!.booking.date, before.booking.date);
+  assert.equal(repository.get()!.booking.timeWindow?.start, before.booking.timeWindow?.start);
+  assert.equal(calendar.listCalls.length, priorCalendarLookups);
+});
+
 test('two WhatsApp senders have isolated booking contexts', async () => {
   const { service, repository } = setup();
   await send(service, initialBooking, { sender: '254700000001' });
@@ -464,7 +480,7 @@ test('calendar lookup failure is surfaced without claiming availability', async 
 
   const result = await send(service, initialBooking);
 
-  assert.match(result.response!, /couldn’t check my calendar/);
+  assert.match(result.response!, /can’t confirm whether that time is open/i);
   assert.doesNotMatch(result.response!, /available at/);
   assert.equal(repository.get()!.stage, 'FAILED');
 });
@@ -575,6 +591,6 @@ test('an expired pending booking is not reused for a short reply', async () => {
   });
 
   assert.equal(result.handled, true);
-  assert.match(result.response!, /booking request expired/);
+  assert.match(result.response!, /meeting request has expired/);
   assert.equal(repository.get()!.stage, 'EXPIRED');
 });

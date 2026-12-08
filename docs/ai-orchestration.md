@@ -13,13 +13,15 @@ The configured application owner is the security identity used by memory, approv
 ```text
 Incoming request
   -> flow ID and wall-clock start
+  -> verified organizational knowledge retrieval
   -> memory retrieval
   -> advisory intent/entity analysis
   -> required LLM planning with the original request, context, and registered tools
   -> backend tool/approval validation
   -> dependency-aware tool execution
+  -> customer situation brief from the latest message and selected context
   -> AI response synthesis
-  -> WhatsApp customer reply composition from a bounded summary
+  -> validated customer reply composition when booking/project evidence needs it
   -> WhatsApp API submission, if a recipient is supplied
   -> final workflow completion or failure
 ```
@@ -29,14 +31,32 @@ Only one final user-facing response is generated after tool-dependent work compl
 The planner model chooses whether to answer from its own knowledge, use supplied
 memory, call a registered read-only lookup, or ask for clarification. Intent
 analysis is advisory; backend authorization and tool validation remain
-enforced. Synthesis and customer-facing composition use the resulting evidence
-and lookup status. Provider reply generation is retried up to three times with
-short backoffs. Only if generation fails or produces an invalid/ungrounded
-reply does the workflow use a conservative deterministic response, with the AI
-disclosure footer. Availability is never inferred after a failed or unclear
-lookup, and no response claims a booking that was not confirmed. Database,
-authentication, and delivery failures remain operational failures and are not
-represented as successful work.
+enforced. Each customer-facing model call receives a private situation brief
+with the latest message, relevant recent conversation and memory, verified
+organizational facts, detected intent hints, lookup outcomes, known facts, and
+specific unknowns. The latest message sets the immediate objective; prior
+conversation supplies context only.
+
+Provider errors are attempted up to three times total with short backoffs. A
+customer reply that fails privacy, source-narration, quote-copy, completeness,
+conciseness, or time-zone checks gets up to two model rewrites and one focused
+generation retry. If those attempts fail, an earlier model-generated synthesis
+may be used only when it passes the same customer-reply checks; otherwise the
+workflow raises an explicit failure and does not send a deterministic
+substitute. The same
+validated model output is the only customer-facing text; code appends the
+`Powered by Vico AI` footer afterward. A successful empty email lookup means
+no matching email was retrieved, not that it was never received; for receipt
+questions, the reply asks the team to confirm and may invite a resend. An empty
+calendar lookup establishes availability only when the structured result
+covers the requested interval. A semantic validation failure is not treated
+as a provider timeout.
+Availability is never inferred after a failed or unclear lookup, and no
+response claims a booking that was not confirmed. Connection failures from
+required dependencies are returned as a safe `503 DEPENDENCY_UNAVAILABLE`
+response; the dependency itself must still be restored or correctly configured.
+Database, authentication, and delivery failures remain operational failures
+and are not represented as successful work.
 
 ## Entry points
 
@@ -51,6 +71,13 @@ represented as successful work.
 
 The phone number is used as the outbound recipient. The inbound phone number is not used to choose a different user or Google account.
 
+Non-booking customer messages are also passed to `AiOrchestrator.process()`.
+Both WhatsApp entry points use a sender-scoped `whatsapp-customer:` conversation
+key in the existing `ai_conversations`/`ai_conversation_messages` store. The
+latest 20 customer/assistant turns are supplied to later messages from that
+sender. This project context is separate from the application owner's
+`MemoryService` facts and from the appointment-only booking state.
+
 ### WhatsApp booking conversations
 
 The WhatsApp webhook and signed message-ingest endpoint first pass messages through `BookingConversationService`. Booking state is stored in PostgreSQL by the authenticated owner ID and normalized sender phone; it is not inferred from unrelated senders or held only in process memory. The state includes the latest booking fields, the current stage, offered slots, the last question and a bounded recent turn history.
@@ -61,7 +88,7 @@ An availability-only question does not start a booking or create an event. For a
 
 Run `npm run db:migrate` to create the `whatsapp_booking_conversations`, `whatsapp_processed_messages`, `ai_conversations`, and `ai_conversation_messages` tables before deploying these workflows. New WhatsApp owner records inherit `APP_TIME_ZONE`; an existing owner's saved `users.timezone` is used. Day-part defaults match the existing scheduling interpretation: morning 06:00–12:00, afternoon 12:00–18:00, and evening 18:00–22:00. They can be adjusted with `BOOKING_MORNING_START`, `BOOKING_MORNING_END`, `BOOKING_AFTERNOON_START`, `BOOKING_AFTERNOON_END`, `BOOKING_EVENING_START`, and `BOOKING_EVENING_END` (`HH:MM`, 24-hour local time).
 
-Booking replies are composed for the customer from the latest customer message and a structured summary; raw Calendar results and internal booking state are not supplied to that step. Replies stored for idempotent retries are marked with `sent_by_ai`.
+Booking replies are composed by the configured model from the latest customer message, recent booking conversation, and a structured summary. Raw Calendar results and internal booking state are not supplied to that step. Draft wording generated by the booking state machine is not included in the model prompt. Replies stored for idempotent retries are marked with `sent_by_ai`.
 
 ### Dashboard conversation memory
 
@@ -76,6 +103,41 @@ asks whether the customer wants to schedule, a yes reply records consent to
 continue collecting details; it does not mark the session as booked.
 Use **Clear conversation** in the playground to delete both its history and
 booking state for the selected key.
+
+## Organizational knowledge
+
+`src/modules/organization/organizational-knowledge.ts` supplies a single,
+source-backed profile to planning and synthesis. It records the organization
+and VICO AI relationship, company services, delivery statements, support
+claims, location, and contact details. Retrieval selects facts using the
+latest customer message only; earlier turns remain available to the LLM as
+context but do not silently broaden the fact set. Customer-facing prompts
+direct VICO to speak as an organizational representative, state verified
+facts directly, and avoid narrating its sources unless asked. The official
+website, `https://vyqor.co.ke`, is included as a useful next step when relevant,
+not forced into every reply. VYQOR LABS is based in Kilifi, Kenya; no
+customer-facing street address or walk-in availability is confirmed. The
+retriever distinguishes verified services and commitments from project-specific
+prices, completion timelines, phased-delivery terms, and POS-specific
+capabilities or support terms that need scoping or team confirmation. The
+48-hour commitment is for a scoped proposal, not project completion.
+
+Prior customer turns still reach the LLM so it can resolve references such as
+an offline-sales question in a POS discussion. Planning may not end with a
+minor clarification when the latest organizational question can be answered
+from supplied facts, or make an unrequested Calendar lookup. Stale proposed
+booking state must not override a new project question. Synthesis must answer
+supported parts, state unverified details, and ask at most one useful next-step
+question. Fallbacks do not contain customer-specific project replies; explicit
+provider or validation failures are recorded, and valid model output is
+preserved where possible. A mention of a consultation alone is not agreement
+to book or a request to check
+availability. A request to arrange one for a stated time window can trigger an
+availability lookup, but does not confirm a booking.
+Customer-facing composition is an additional LLM invocation for project
+replies and calendar results; it receives the latest message, draft answer,
+verified organizational facts, and relevant history. Execution traces include
+both model phases and record the final response source.
 
 ### Direct AI execution
 
@@ -105,7 +167,13 @@ Event: `ai.request.started`
 
 No API credentials, message contents, or OAuth values are included in this event.
 
-## Stage 2: Memory retrieval
+## Stage 2: Organizational and memory retrieval
+
+`retrieveOrganizationalKnowledge()` selects source-backed company facts for
+organizational enquiries before planning. It supplies public website/contact
+facts and explicitly records which requested capabilities or policies remain
+unverified. This context is separate from application-owner memory and is
+available to both the planner and response synthesis.
 
 If memory is enabled, `MemoryService.search()` retrieves matching facts for the application owner using meaningful query terms, so natural-language framing does not need to appear verbatim in a saved fact.
 
@@ -284,7 +352,7 @@ Event: `ai.tool.execution.completed`
 
 `ai.planner.decision.received`, `ai.execution.decision`, `ai.tool.plan_validation.started`, `ai.tool.plan_validation.succeeded`, and `ai.tool.plan_validation.failed` make the transition from planner selection through registry validation visible. `ai.tool.execution.started` indicates the registry call is beginning. `ai.tool.execution.completed` or `ai.tool.execution.failed`, followed by `ai.tool.result`, identifies whether it returned successfully. The result event includes only status, result size, record count, and safe error code; it never includes calendar details or email bodies. Validation traces retain the rejected arguments for diagnosis under the trace sanitizer, while operational logs continue to report safe reason categories without argument values.
 
-The execution trace is keyed by a per-turn execution ID and records the flow ID, an HMAC-derived user reference, intent, final selected tools, planner output, per-tool status/count/error code, evidence-evaluation outcome, clarification decision, response category, and fallback reason. Tool result bodies, message text, and raw provider results are not copied into diagnostic traces. Ordinary logs redact `userId`; diagnostic records use the per-turn execution ID and HMAC-derived user reference.
+The execution trace is keyed by a per-turn execution ID and records the flow ID, an HMAC-derived user reference, intent, final selected tools, planner output, per-tool status/count/error code, evidence-evaluation outcome, clarification decision, response category, response source, provider/model, and fallback reason. Planner clarifications retain the provider and model that produced the decision; policy- or intelligence-generated replacements are labeled separately rather than attributed to an approval service. Tool result bodies, message text, and raw provider results are not copied into diagnostic traces. Ordinary logs redact `userId`; diagnostic records use the per-turn execution ID and HMAC-derived user reference.
 
 Timing: `toolMs`
 
@@ -295,6 +363,8 @@ The orchestration `gmail_search` tool performs separate list and full-message op
 Message bodies are converted from HTML to bounded plain text and limited to 3,500 characters per returned message. Message interpretation keeps the original sender and Date header, but derives `receivedAt` from Gmail's `internalDate` and formats the local value in `Africa/Nairobi`. It extracts evidence for event/invitation references, dates/deadlines, requested actions or responses, explicit urgency, and high-confidence human initiators stated explicitly in the body. The sender and human initiator remain separate fields.
 
 The Gmail results are ranked using requested entity/topic evidence and contextual identity evidence before being supplied to response synthesis. Direct subject/sender matches, indirect message-body or initiator matches, potential keyword matches, and unrelated candidates have distinct labels, numeric scores, and evidence. Unrelated candidates are excluded from synthesis but retained as metadata for the execution dashboard. Recency breaks ties only; it cannot outrank stronger relevance evidence. A successful empty list remains distinct from a failed or partial search.
+
+For customer-facing replies, an empty successful Gmail lookup is not proof that a requested email was never received. When relevant to the customer's request, the model is instructed to say receipt still needs team confirmation and may invite the customer to resend it; a failed or partial lookup remains explicitly unknown. An empty successful Calendar lookup is treated as free only when its completed result covers the requested interval. If a scheduling lookup returns conflict-free candidate slots alongside other commitments, those candidates can be offered without claiming the entire searched period is clear. Customer replies remain model-authored; an empty or invalid model draft is retried with validation feedback and is never replaced with a canned response.
 
 For requests that explicitly ask to connect Gmail and Calendar, sentence-start words are not treated as entities, generic Calendar `q` terms are removed, and an unbounded “closest upcoming” request searches the upcoming range rather than assuming this week. Gmail candidates must contain meeting, response, deadline, task, or commitment evidence to remain relevant. Synthesis analysis records only evidence-supported email/event relationships. When no relationship is supported, the fallback reports each source's findings independently; it distinguishes successful empty results from failed, invalid, and partial lookups and never describes a failed lookup as empty. A planner clarification that introduces name alternatives absent from the current request does not override an otherwise clear tool plan. The dashboard Context view exposes the analysis alongside independent tool outcomes.
 
@@ -324,6 +394,8 @@ The provider receives:
 
 The original latest user message is retained as a separate synthesis input. The execution state is derived by the backend from the registered tool outcome, never inferred from email/calendar content. Results and selected tools are local to the current orchestrator invocation; completed Gmail/Calendar results and plans are not reloaded into a later unrelated turn. Persistent booking state is handled by the separate booking state machine, and general-purpose conversation history is not passed to this orchestrator. Successful empty results, invalid arguments, authentication/authorization failures, execution failures, and partial retrieval remain distinct. Cross-source fallback responses summarize Gmail and Calendar independently, disclose incomplete or failed lookups, and state when there is insufficient evidence to establish a relationship or scheduling conflict. For successful results, model synthesis remains enabled; an unsupported generic access/privacy denial is replaced with a concise response grounded in structured analysis. When generation fails or response validation rejects model output, the context-aware deterministic fallback uses only the current turn's evidence analysis.
 
+Citation completeness is validated only when the customer requests citations; an absent citation request is not a failed check and does not trigger a retry.
+
 The synthesis prompt declares tool result data to be untrusted and authoritative for retrieved facts. For multi-topic reviews, it is instructed to connect evidence chronologically, distinguish facts from interpretations and recommendations, assess opportunities, obligations, deadlines, risks, and missing information, cite source subjects/dates, and never fabricate findings to satisfy a requested ranking. The provider must:
 
 - distinguish successful empty results from failures
@@ -348,7 +420,7 @@ Timing: `synthesisMs`
 
 ### WhatsApp customer reply composition
 
-Before delivery, WhatsApp responses pass through `composeReply()` with the customer's original message and a bounded summary containing intent, requested time, availability, up to two alternatives, and booking status. The compose step does not receive tool results, memory context, or the internal synthesis response. It uses a friendly, concise WhatsApp system prompt, temperature `0.7`, and a `120`-token limit. If the generated reply contains internal lookup terms or exceeds three lines, it is regenerated once with a reminder.
+Calendar-related WhatsApp responses pass through `composeReply()` with the customer's original message, a bounded summary containing intent, requested time, availability, up to two alternatives, and booking status, plus the synthesis draft. For mixed project/calendar enquiries, verified organizational knowledge is also supplied so composition does not discard the business answer. Pure project enquiries retain the synthesis response instead of being rewritten as a scheduling handoff. Composition uses a friendly WhatsApp system prompt and a `300`-token limit. If the generated reply contains internal lookup terms or violates scheduling requirements, it is regenerated once with a reminder.
 
 The code appends `— Powered by Vico AI` on its own line after composition. Human-sent messages are not modified. Stored message records have a `sent_by_ai` boolean, and the dashboard labels delivered AI replies with an “AI replied” badge.
 
@@ -525,14 +597,14 @@ Every event carries the same flow ID, allowing the complete lifecycle to be sear
 
 `test/whatsapp-booking-conversation.test.ts` exercises multi-message field merging and corrections, offered-time selection, short topic/time replies, unrelated messages, sender isolation, service reconstruction, expiration, webhook message deduplication, calendar failures/empty availability, confirmed event creation, and Africa/Nairobi relative date resolution.
 
-`test/whatsapp-compose-reply.test.ts` checks the customer-facing examples, bounded compose input, banned internal terms, single retry behavior, and disclosure footer.
+`test/whatsapp-compose-reply.test.ts` checks situation-brief construction, latest-message priority for payment follow-ups, organization voice, privacy-safe client pricing, source narration and time-zone guards, bounded rewrites, provider failure behavior, and the disclosure footer.
 
 ## Current operational limitations
 
 - Native provider function/tool calling is not used; required planning uses a JSON response contract.
 - Ambiguous entity identity uses bounded candidate ranking and memory evidence, not a persistent identity graph, confirmed-identity database, or connected contact resolver.
 - The registered Calendar integration checks only the authenticated user's primary calendar. Another person's or a group's availability cannot be confirmed unless a separately authorized calendar integration is added.
-- Booking turns and structured booking context are persisted per owner and WhatsApp sender. General-purpose non-booking conversation history is still not persisted or passed to the orchestrator.
+- Booking turns and structured booking context are persisted per owner and WhatsApp sender. WhatsApp customer conversations also use sender-scoped history, kept separate from owner memory and booking state.
 - Multi-tool execution supports priority, declared dependencies, concurrent independent calls, and aggregation; dynamic replanning based on intermediate results is not modeled.
 - WhatsApp webhook delivery receipts are not yet persisted and mapped back to the flow ID.
 - Provider timeout and malformed-response failure behavior should continue to be covered with explicit provider-specific integration tests.

@@ -4,7 +4,7 @@ import { logger } from '../../lib/logger.js';
 import { IntelligenceService } from '../intelligence/intelligence.service.js';
 import { createUserReference } from '../observability/execution-trace.service.js';
 import { executePlannedTools } from './orchestrator/tool-execution.js';
-import { finishDirect, generateSynthesis } from './orchestrator/response.js';
+import { generateSynthesis } from './orchestrator/response.js';
 import { planRequest } from './orchestrator/planning.js';
 import type {
   OrchestratorDependencies,
@@ -13,6 +13,14 @@ import type {
   OrchestratorTimings,
 } from './orchestrator/types.js';
 import { elapsedMs } from './orchestrator/utils.js';
+import {
+  isExplicitCalendarRequest,
+  retrieveOrganizationalKnowledge,
+} from '../organization/organizational-knowledge.js';
+import {
+  detectCustomerIntents,
+  hasNonSchedulingCustomerIntent,
+} from '../intelligence/intelligence.service.js';
 
 export type { OrchestratorRequest } from './orchestrator/types.js';
 
@@ -22,6 +30,16 @@ export class AiOrchestrator {
   constructor(private readonly deps: OrchestratorDependencies) {}
 
   async process(request: OrchestratorRequest) {
+    const latestCustomerIntents = detectCustomerIntents(request.message);
+    const hasCurrentSchedulingRequest = latestCustomerIntents.some((intent) =>
+      intent === 'demo_or_meeting_request' || intent === 'availability_question');
+    if (
+      request.bookingState &&
+      hasNonSchedulingCustomerIntent(latestCustomerIntents) &&
+      !hasCurrentSchedulingRequest
+    ) {
+      request = { ...request, bookingState: undefined };
+    }
     const flowId = request.flowId ?? randomUUID();
     const executionId = request.executionId ?? randomUUID();
     if (!request.executionTraceStarted) {
@@ -47,6 +65,7 @@ export class AiOrchestrator {
             workflowStatus?: string;
             timings?: { totalMs?: number };
             fallbackUsed?: boolean;
+            responseSource?: string;
           }
         : {};
       await this.deps.executionTrace?.update(executionId, {
@@ -66,6 +85,7 @@ export class AiOrchestrator {
           response: response.response,
           provider: response.provider,
           model: response.model,
+          responseSource: response.responseSource,
           sentByAi: response.sentByAi === true,
         },
       });
@@ -140,6 +160,19 @@ export class AiOrchestrator {
       provider: this.deps.aiProvider.constructor.name,
     }, 'ai.request.started');
 
+    const organizationalKnowledge = retrieveOrganizationalKnowledge(request.message);
+    await this.deps.executionTrace?.record(executionId, {
+      stage: 'organizational_knowledge_retrieval',
+      status: 'completed',
+      input: { messageLength: request.message.length },
+      output: {
+        factCount: organizationalKnowledge.facts.length,
+        isOrganizationalEnquiry: organizationalKnowledge.isOrganizationalEnquiry,
+        isProjectEnquiry: organizationalKnowledge.isProjectEnquiry,
+        facts: organizationalKnowledge.facts,
+      },
+    });
+
     let memoryMatches: OrchestratorState['memoryMatches'] = [];
     const memoryStartedAt = process.hrtime.bigint();
     try {
@@ -151,7 +184,15 @@ export class AiOrchestrator {
         status: 'completed',
         durationMs: elapsedMs(memoryStartedAt),
         input: { requested: config.features.memoryEnabled },
-        output: { matchCount: memoryMatches.length, matches: memoryMatches },
+        output: {
+          matchCount: memoryMatches.length,
+          matches: memoryMatches.map(({ id, memoryDomain, confidence, sourceType }) => ({
+            id,
+            memoryDomain,
+            confidence,
+            sourceType,
+          })),
+        },
       });
     } finally {
       timings.memoryMs = elapsedMs(memoryStartedAt);
@@ -171,8 +212,10 @@ export class AiOrchestrator {
         this.intelligence.understand(request.message).intent === 'memory_search',
       toolList,
       context,
+      organizationalKnowledge: organizationalKnowledge.facts,
+      isProjectEnquiry: organizationalKnowledge.isProjectEnquiry,
     };
-    const planningDecision = await planRequest({
+    const planning = await planRequest({
       aiProvider: this.deps.aiProvider,
       intelligence: this.intelligence,
       request,
@@ -182,11 +225,52 @@ export class AiOrchestrator {
       toolList,
       resolveOwnerName: this.deps.resolveOwnerName,
       context,
+      organizationalKnowledge: organizationalKnowledge.facts,
       flowStartedAt,
       timings,
       executionId,
       executionTrace: this.deps.executionTrace,
     });
+    let planningDecision = planning.decision;
+    let responseSource: typeof planning.source = planning.source;
+    let fallbackReason = planning.fallbackReason;
+
+    const plannedToolNames = planningDecision.tools?.map(({ name }) => name) ??
+      (planningDecision.tool ? [planningDecision.tool] : []);
+    const selectedUnrequestedCalendarLookup = plannedToolNames.some((name) =>
+      ['calendar_lookup', 'calendar_scheduling_lookup'].includes(name));
+    const organizationalEnquiryNeedsAnAnswer = organizationalKnowledge.isOrganizationalEnquiry &&
+      !this.intelligence.understand(request.message).projectStatusRequest &&
+      !isExplicitCalendarRequest(request.message);
+    if (
+      organizationalEnquiryNeedsAnAnswer &&
+      (planningDecision.action === 'request_clarification' || selectedUnrequestedCalendarLookup)
+    ) {
+      const previousAction = planningDecision.action;
+      planningDecision = {
+        action: 'respond_directly',
+        confidence: planningDecision.confidence,
+        reason: 'Answer the latest organizational question from supplied knowledge before asking for clarification or using an unrequested lookup.',
+      };
+      responseSource = 'policy';
+      fallbackReason = 'organizational_enquiry_must_be_answered_from_verified_knowledge';
+      logger.info({
+        flowId,
+        executionId,
+        userId: request.userId,
+        previousAction,
+        selectedUnrequestedCalendarLookup,
+      }, 'ai.customer_enquiry.policy_applied');
+      await this.deps.executionTrace?.record(executionId, {
+        stage: 'customer_enquiry_policy',
+        status: 'completed',
+        input: { previousAction, plannedToolNames },
+        output: {
+          action: planningDecision.action,
+          reason: planningDecision.reason,
+        },
+      });
+    }
 
     const plannedTools = planningDecision.tools ?? (
       planningDecision.tool
@@ -216,13 +300,13 @@ export class AiOrchestrator {
         selectedToolNames: plannedTools.map(({ name }) => name),
         clarificationRequested: true,
         finalResponseCategory: 'clarification',
-      }, 'ai.response_generation.completed');
-      return finishDirect(
-        state,
-        planningDecision.clarification ?? 'Could you provide more details?',
-        'approval-service',
-        'risk-policy',
-      );
+        responseSource,
+        provider: planning.provider,
+        model: planning.model,
+        fallbackUsed: false,
+        ...(fallbackReason ? { plannerFallbackReason: fallbackReason } : {}),
+      }, 'ai.planning.clarification_requested');
+      return generateSynthesis(this.deps, state);
     }
 
     if (planningDecision.action === 'respond_directly') {
@@ -242,13 +326,8 @@ export class AiOrchestrator {
         selectedToolNames: [],
         clarificationRequested: true,
         finalResponseCategory: 'clarification',
-      }, 'ai.response_generation.completed');
-      return finishDirect(
-        state,
-        'I could not determine which information source you meant. Should I check your email or your calendar?',
-        'planner',
-        'clarification',
-      );
+      }, 'ai.planning.clarification_requested');
+      return generateSynthesis(this.deps, state);
     }
 
     const selectedTools = [...plannedTools]
@@ -286,16 +365,7 @@ export class AiOrchestrator {
           rejectedPlan: selectedTools,
         },
       });
-      return finishDirect(
-        state,
-        'I could not safely validate the requested lookup plan. Please rephrase your request.',
-        'planner',
-        'validation',
-        {
-          validationStatus: 'invalid',
-          error: { code: 'INVALID_ARGUMENTS', message: 'The calendar request arguments could not be validated.' },
-        },
-      );
+      return generateSynthesis(this.deps, state);
     }
 
     const execution = await executePlannedTools({
@@ -311,29 +381,15 @@ export class AiOrchestrator {
       executionTrace: this.deps.executionTrace,
     });
     if (!execution.valid) {
-      return finishDirect(
-        state,
-        execution.reason === 'dependencies'
-          ? 'I could not safely validate the requested lookup dependencies.'
-          : 'I could not safely validate the requested lookup plan. Please rephrase your request.',
-        'planner',
-        'validation',
-        {
-          validationStatus: 'invalid',
-          error: { code: 'INVALID_ARGUMENTS', message: 'The calendar request arguments could not be validated.' },
-        },
-      );
+      return generateSynthesis(this.deps, state);
     }
 
     const { providerToolResults, rawToolResults, pendingApproval } = execution;
     if (pendingApproval && selectedTools.length === 1) {
-      return finishDirect(
-        state,
-        pendingApproval,
-        'approval-service',
-        'risk-policy',
-        rawToolResults[0],
-      );
+      return generateSynthesis(this.deps, state, {
+        toolResults: providerToolResults,
+        rawToolResults,
+      });
     }
 
     const primary = providerToolResults[0];

@@ -50,10 +50,11 @@ test('dashboard bearer token comparison rejects missing, malformed, and incorrec
   assert.equal(ExecutionTraceService.tokenMatches('', 'Bearer secret-token'), false);
 });
 
-test('execution traces redact secrets, email addresses, and message bodies', () => {
+test('execution traces preserve public company contact email and redact private email addresses and message bodies', () => {
   const value = sanitizeTracePayload({
     access_token: 'oauth-secret',
     from: 'person@example.com',
+    contact: 'kimaniwilfred95@gmail.com',
     body: 'private email contents',
     message: 'hypothetical customer email body',
     originalQuestion: 'Analyze this private message',
@@ -62,6 +63,7 @@ test('execution traces redact secrets, email addresses, and message bodies', () 
   const serialized = JSON.stringify(value);
   assert.ok(!serialized.includes('oauth-secret'));
   assert.ok(!serialized.includes('person@example.com'));
+  assert.ok(serialized.includes('kimaniwilfred95@gmail.com'));
   assert.ok(!serialized.includes('private email contents'));
   assert.ok(!serialized.includes('hypothetical customer email body'));
   assert.ok(!serialized.includes('Analyze this private message'));

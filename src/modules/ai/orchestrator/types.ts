@@ -28,7 +28,9 @@ export type OrchestratorDependencies = {
   aiProvider: AiProvider;
   resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
   resolveOwnerName?: (userId: string) => Promise<string | undefined>;
-  whatsappService?: { sendTextMessage(to: string, text: string): Promise<unknown> };
+  whatsappService?: {
+    sendTextMessage(to: string, text: string, conversationKey?: string): Promise<unknown>;
+  };
   executionTrace?: ExecutionTraceService;
 };
 
@@ -52,6 +54,8 @@ export type OrchestratorState = {
   memorySearchRequested: boolean;
   toolList: ReturnType<ToolRegistry['list']>;
   context: string[];
+  organizationalKnowledge: string[];
+  isProjectEnquiry: boolean;
 };
 
 export type ProviderToolResult = NonNullable<AiProviderInput['toolResults']>[number];

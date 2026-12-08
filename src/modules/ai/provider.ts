@@ -10,6 +10,7 @@ export type {
 } from './provider/types.js';
 export { AI_SYSTEM_PROMPT, createPlanningPrompt } from './provider/prompts.js';
 export { AiProviderError } from './provider/errors.js';
+export { ModelCallError, callModelWithRetry } from './provider/retry.js';
 export {
   PlanningJsonError,
   PlanningSchemaError,

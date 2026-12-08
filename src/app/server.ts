@@ -23,9 +23,33 @@ function formatResponseBody(payload: string | Buffer | null) {
   }
 }
 
+const unavailableDependencyCodes = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+]);
+
+export function isUnavailableDependencyError(error: unknown) {
+  const visited = new Set<object>();
+  let current = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current);
+    if ('code' in current && typeof current.code === 'string' &&
+      unavailableDependencyCodes.has(current.code)) {
+      return true;
+    }
+    current = 'cause' in current ? current.cause : undefined;
+  }
+  return false;
+}
+
 export async function createHttpServer(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
+      level: 'warn',
       serializers: {
         req: (request) => ({
           method: request.method,
@@ -41,7 +65,7 @@ export async function createHttpServer(): Promise<FastifyInstance> {
           colorize: Boolean(process.stdout.isTTY),
           translateTime: 'SYS:yyyy-mm-dd HH:MM:ss.l',
           ignore: 'pid,hostname',
-          singleLine: false,
+          singleLine: true,
         },
       },
     },
@@ -94,11 +118,12 @@ export async function createHttpServer(): Promise<FastifyInstance> {
           validationContext?: unknown;
         }
       : {};
+    const dependencyUnavailable = isUnavailableDependencyError(error);
     const statusCode = typeof errorProperties.statusCode === 'number' &&
       errorProperties.statusCode >= 400 &&
       errorProperties.statusCode < 600
-      ? errorProperties.statusCode
-      : 500;
+      ? dependencyUnavailable ? 503 : errorProperties.statusCode
+      : dependencyUnavailable ? 503 : 500;
     const message = error instanceof Error ? error.message : String(error);
     const errorName = error instanceof Error ? error.name : 'Error';
     const errorLabel = statusCode === 400
@@ -109,15 +134,19 @@ export async function createHttpServer(): Promise<FastifyInstance> {
           ? 'Forbidden'
           : statusCode === 404
             ? 'Not Found'
-            : statusCode === 500
+            : statusCode === 503
+              ? 'Service Unavailable'
+              : statusCode === 500
               ? 'Internal Server Error'
               : errorName;
     request.log.error({ err: error }, message);
     return reply.code(statusCode).send({
       statusCode,
       error: errorLabel,
-      code: errorProperties.code,
-      message,
+      code: dependencyUnavailable ? 'DEPENDENCY_UNAVAILABLE' : errorProperties.code,
+      message: dependencyUnavailable
+        ? 'A required service is temporarily unavailable. Please try again shortly.'
+        : message,
       ...(errorProperties.validation ? { validation: errorProperties.validation } : {}),
       ...(errorProperties.validationContext
         ? { validationContext: errorProperties.validationContext }

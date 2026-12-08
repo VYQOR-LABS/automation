@@ -8,6 +8,7 @@ import { db } from './db/client.js';
 import { users } from './db/schema.js';
 import { AiOrchestrator } from './modules/ai/orchestrator.js';
 import { createAiProvider } from './modules/ai/provider.factory.js';
+import type { AiProvider } from './modules/ai/provider.js';
 import { GoogleAuthService } from './modules/google/google.service.js';
 import { CalendarService } from './modules/google/calendar.service.js';
 import { GmailService } from './modules/google/gmail.service.js';
@@ -26,6 +27,8 @@ import { registerAppTools } from './app/register-tools.js';
 import { createHttpServer } from './app/server.js';
 import { ExecutionTraceService } from './modules/observability/execution-trace.service.js';
 import { ConversationMemoryService } from './modules/conversation/conversation-memory.service.js';
+import { ActionGateway } from './modules/actions/action-gateway.js';
+import { PostgresSimulatedActionStore } from './modules/actions/simulated-action.repository.js';
 import {
   registerAiAndApprovalRoutes,
   registerDashboardRoutes,
@@ -72,15 +75,32 @@ type GoogleAuthServiceContract = Pick<
 export async function buildApp(
   dependencies: {
     googleAuthService?: GoogleAuthServiceContract;
+    aiProvider?: AiProvider;
+    whatsappService?: WhatsAppService;
     gmailService?: Pick<GmailService, 'listMessages' | 'getMessage' | 'sendMessage'>;
     whatsappPhoneNumberId?: string;
     whatsappBusinessAccountId?: string;
     whatsappWebhookSecret?: string;
     whatsappVerifyToken?: string;
     ownerUserIdResolver?: () => Promise<string>;
+    ownerNameResolver?: (userId: string) => Promise<string>;
     userTimeZoneResolver?: (userId: string) => Promise<string | undefined>;
+    executionTrace?: ExecutionTraceService;
+    actionGateway?: ActionGateway;
     bookingConversationService?: Pick<BookingConversationService, 'handleMessage'>;
-    conversationMemoryService?: Pick<ConversationMemoryService, 'prepareTurn' | 'saveTurn' | 'clear'>;
+    conversationMemoryService?: Pick<
+      ConversationMemoryService,
+      | 'prepareTurn'
+      | 'saveTurn'
+      | 'prepareCustomerTurn'
+      | 'saveCustomerTurn'
+      | 'clear'
+      | 'holdCustomerMessage'
+      | 'listHeldCustomerMessages'
+      | 'getHeldCustomerMessage'
+      | 'resolveHeldCustomerMessage'
+      | 'claimHeldCustomerMessage'
+    >;
   } = {},
 ) {
   const app = await createHttpServer();
@@ -109,8 +129,8 @@ export async function buildApp(
     return ownerUserIdPromise;
   };
   const memoryService = new MemoryService();
-  const aiProvider = createAiProvider();
-  const resolveOwnerName = async (userId: string) => {
+  const aiProvider = dependencies.aiProvider ?? createAiProvider();
+  const resolveOwnerName = dependencies.ownerNameResolver ?? (async (userId: string) => {
     const [owner] = await db.select({
       displayName: users.displayName,
       fullName: users.fullName,
@@ -122,10 +142,12 @@ export async function buildApp(
       .map((name) => name?.trim().split(/\s+/)[0])
       .find((name) => name && name.toLowerCase() !== 'whatsapp');
     return firstName ?? 'Wilfred';
-  };
+  });
   const composeBookingReply = async (input: {
     customerMessage: string;
     summary: ComposeReplySummary;
+    draftResponse: string;
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
   }) => {
     const userId = await requireAppOwnerUserId();
     return composeReply({
@@ -143,16 +165,42 @@ export async function buildApp(
   const calendarService = new CalendarService(approvalService, googleAuthService);
   const gmailService = dependencies.gmailService ??
     new GmailService(approvalService, googleAuthService);
-  const whatsappService = new WhatsAppService(whatsappWebhookSecret);
+  const whatsappService = dependencies.whatsappService ??
+    new WhatsAppService(whatsappWebhookSecret);
+  const actionGateway = dependencies.actionGateway ??
+    new ActionGateway(config.flowComplete, new PostgresSimulatedActionStore());
+  const orchestratorWhatsAppService = {
+    sendTextMessage: async (to: string, text: string, conversationKey?: string) => {
+      const result = await actionGateway.sendWhatsAppMessage({
+        to,
+        text,
+        ...(conversationKey ? { conversationKey } : {}),
+        purpose: 'assistant_reply',
+      }, () => whatsappService.sendTextMessage(to, text));
+      return result.mode === 'test'
+        ? { simulated: true, actionId: result.actionId }
+        : result.result;
+    },
+  };
   const toolRegistry = registerAppTools(calendarService, gmailService);
 
   const messagingService = new MessagingService();
   const conversationMemoryService =
     dependencies.conversationMemoryService ?? new ConversationMemoryService();
+  const bookingCalendar = {
+    listEvents: (options: { startDate: string; endDate: string; timeZone: string }) =>
+      calendarService.listEvents(options),
+    getEvent: (eventId: string) => calendarService.getEvent(eventId),
+    createEvent: async (event: import('googleapis').calendar_v3.Schema$Event) =>
+      (await actionGateway.createCalendarEvent(
+        event,
+        () => calendarService.createEvent(event),
+      )).result,
+  };
   const bookingConversationService = dependencies.bookingConversationService ??
     new BookingConversationService({
       repository: new PostgresBookingConversationRepository(),
-      calendar: calendarService,
+      calendar: bookingCalendar,
       approval: approvalService,
       composeReply: composeBookingReply,
       resolveUserTimeZone: dependencies.userTimeZoneResolver ?? (async (userId) => {
@@ -163,7 +211,7 @@ export async function buildApp(
         return user?.timeZone ?? undefined;
       }),
     });
-  const executionTrace = new ExecutionTraceService();
+  const executionTrace = dependencies.executionTrace ?? new ExecutionTraceService();
   const aiOrchestrator = new AiOrchestrator({
     memoryService,
     toolRegistry,
@@ -177,7 +225,7 @@ export async function buildApp(
       return user?.timeZone ?? undefined;
     }),
     resolveOwnerName,
-    whatsappService,
+    whatsappService: orchestratorWhatsAppService,
     executionTrace,
   });
 
@@ -239,6 +287,7 @@ export async function buildApp(
     calendarService,
     gmailService,
     whatsappService,
+    actionGateway,
     bookingConversationService,
     approvalService,
     toolRegistry,

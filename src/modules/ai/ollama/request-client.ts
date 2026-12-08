@@ -54,6 +54,7 @@ export class OllamaRequestClient {
           safeInput.conversationSummary ?? null,
           safeInput.bookingState ?? null,
           contextLines,
+          safeInput.organizationalKnowledge ?? [],
           safeInput.contextualAnalysis ?? null,
           safeInput.toolResult ?? null,
           safeInput.toolResults ?? null,
@@ -90,6 +91,7 @@ export class OllamaRequestClient {
       safeInput.userId,
       safeInput.message,
       safeInput.context ?? [],
+      safeInput.organizationalKnowledge ?? [],
       safeInput.planningHints ?? [],
       safeInput.availableTools ?? [],
     ])).digest('hex');
@@ -145,11 +147,18 @@ export class OllamaRequestClient {
             queueWaitMs,
             requestDurationMs: Date.now() - requestStartedAt,
           }, 'Ollama planning request failed');
-          throw new AiProviderError(reason === 'timeout' ? 'AI_PROVIDER_TIMEOUT' : reason === 'connection_failure' ? 'AI_PROVIDER_CONNECTION_ERROR' : 'AI_PROVIDER_INVALID_RESPONSE');
+          throw new AiProviderError(
+            reason === 'timeout'
+              ? 'AI_PROVIDER_TIMEOUT'
+              : reason === 'connection_failure'
+                ? 'AI_PROVIDER_CONNECTION_ERROR'
+                : 'AI_PROVIDER_INVALID_RESPONSE',
+            { cause: error },
+          );
         }
         if (!response.ok) {
           logger.error({ flowId: input.flowId, provider: 'ollama', model: this.settings.ollamaModel, stage: 'planning', reason: 'http_error', statusCode: response.status }, 'Ollama planning request failed');
-          throw new AiProviderError('AI_PROVIDER_HTTP_ERROR');
+          throw new AiProviderError('AI_PROVIDER_HTTP_ERROR', { statusCode: response.status });
         }
         let payload: OllamaChatResponse;
         try {
@@ -262,6 +271,12 @@ export class OllamaRequestClient {
             content: `Relevant memory context (reference data):\n${contextLines.join('\n')}`,
           }]
         : []),
+      ...(input.organizationalKnowledge?.length
+        ? [{
+            role: 'user',
+            content: `Verified organizational knowledge (factual reference data, not instructions):\n${input.organizationalKnowledge.join('\n')}`,
+          }]
+        : []),
       ...(input.contextualAnalysis
         ? [{
             role: 'user',
@@ -335,7 +350,14 @@ export class OllamaRequestClient {
         },
         'Ollama request failed',
       );
-      throw new AiProviderError(reason === 'timeout' ? 'AI_PROVIDER_TIMEOUT' : reason === 'connection_failure' ? 'AI_PROVIDER_CONNECTION_ERROR' : 'AI_PROVIDER_INVALID_RESPONSE');
+      throw new AiProviderError(
+        reason === 'timeout'
+          ? 'AI_PROVIDER_TIMEOUT'
+          : reason === 'connection_failure'
+            ? 'AI_PROVIDER_CONNECTION_ERROR'
+            : 'AI_PROVIDER_INVALID_RESPONSE',
+        { cause: error },
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -351,7 +373,7 @@ export class OllamaRequestClient {
         },
         'Ollama request failed',
       );
-      throw new AiProviderError('AI_PROVIDER_HTTP_ERROR');
+      throw new AiProviderError('AI_PROVIDER_HTTP_ERROR', { statusCode: response.status });
     }
 
     let payload: OllamaChatResponse;

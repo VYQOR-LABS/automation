@@ -30,6 +30,9 @@ export function sanitizeAiProviderInput(input: AiProviderInput): AiProviderInput
     ...(input.context
       ? { context: input.context.map(redactProviderSecrets) }
       : {}),
+    ...(input.organizationalKnowledge
+      ? { organizationalKnowledge: input.organizationalKnowledge.map(redactProviderSecrets) }
+      : {}),
     ...(input.contextualAnalysis
       ? { contextualAnalysis: redactProviderSecrets(input.contextualAnalysis) }
       : {}),

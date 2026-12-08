@@ -139,13 +139,7 @@ export function parsePlanningJson(raw: string): AiPlanningDecision {
   let value = nestedDecision
     ? { ...outerFields, ...nestedDecision }
     : root;
-  const plannedTools = Array.isArray(value.tools) ? value.tools : [];
-  if (
-    value.action === 'execute_multiple_tools' &&
-    plannedTools.length >= 2 &&
-    typeof value.tool === 'string' &&
-    !value.tool.trim()
-  ) {
+  if (typeof value.tool === 'string' && !value.tool.trim()) {
     const { tool: _emptyLegacyTool, ...withoutLegacyTool } = value;
     value = withoutLegacyTool;
   }

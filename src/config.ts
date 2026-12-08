@@ -1,7 +1,7 @@
 import * as dotenv from 'dotenv';
 import type { AiProviderSettings } from './modules/ai/provider.js';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const appBaseUrl = process.env.APP_BASE_URL ??
   process.env.RENDER_EXTERNAL_URL ??
@@ -87,10 +87,74 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
 
   const openAiApiKey = env.OPENAI_API_KEY ?? '';
   const openAiModel = env.OPENAI_MODEL ?? 'gpt-4o-mini';
-  const groqApiKey = env.GROQ_API_KEY ?? '';
+  const numberedGroqKeys = Object.entries(env)
+    .flatMap(([name, value]) => {
+      const match = /^GROQ_API_KEY(\d+)$/.exec(name);
+      return match && value?.trim()
+        ? [{ index: Number(match[1]), value: value.trim() }]
+        : [];
+    })
+    .sort((left, right) => left.index - right.index)
+    .map(({ value }) => value);
+  const groqApiKeys = [...new Set([
+    ...(env.GROQ_API_KEY?.trim() ? [env.GROQ_API_KEY.trim()] : []),
+    ...numberedGroqKeys,
+  ])];
+  const groqApiKey = groqApiKeys[0] ?? '';
   const groqAiModel = env.GROQ_AI_MODEL ?? 'llama-3.3-70b-versatile';
   const ollamaBaseUrl = env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434';
   const ollamaModel = env.OLLAMA_MODEL ?? 'phi3';
+  const backupProviderValue = env.BACKUP_AI_PROVIDER?.trim();
+  if (
+    backupProviderValue &&
+    backupProviderValue !== 'ollama' &&
+    backupProviderValue !== 'openai' &&
+    backupProviderValue !== 'groq'
+  ) {
+    throw new Error('BACKUP_AI_PROVIDER must be "ollama", "openai", or "groq".');
+  }
+  const backupAiProvider = backupProviderValue as AiProviderSettings['backupAiProvider'];
+  const backupAiApiKey = backupAiProvider
+    ? env.BACKUP_AI_API_KEY?.trim() ||
+      (backupAiProvider === 'openai'
+        ? openAiApiKey
+        : backupAiProvider === 'groq'
+          ? groqApiKey
+          : '')
+    : undefined;
+  const backupAiModel = backupAiProvider
+    ? env.BACKUP_AI_MODEL ??
+      (backupAiProvider === 'openai'
+        ? openAiModel
+        : backupAiProvider === 'groq'
+          ? groqAiModel
+          : ollamaModel)
+    : undefined;
+  const backupAiBaseUrl = backupAiProvider === 'ollama'
+    ? env.BACKUP_AI_BASE_URL ?? ollamaBaseUrl
+    : undefined;
+
+  if (backupAiProvider && backupAiProvider !== 'ollama' && !backupAiApiKey) {
+    throw new Error('BACKUP_AI_API_KEY or the matching provider API key is required when BACKUP_AI_PROVIDER uses a hosted provider.');
+  }
+  if (backupAiProvider && !backupAiModel?.trim()) {
+    throw new Error('BACKUP_AI_MODEL must not be empty when BACKUP_AI_PROVIDER is configured.');
+  }
+  if (backupAiBaseUrl) {
+    let parsedBackupUrl: URL;
+    try {
+      parsedBackupUrl = new URL(backupAiBaseUrl);
+    } catch {
+      throw new Error('BACKUP_AI_BASE_URL must be a valid HTTP(S) URL.');
+    }
+    if (
+      (parsedBackupUrl.protocol !== 'http:' && parsedBackupUrl.protocol !== 'https:') ||
+      parsedBackupUrl.username ||
+      parsedBackupUrl.password
+    ) {
+      throw new Error('BACKUP_AI_BASE_URL must be a valid HTTP(S) URL without credentials.');
+    }
+  }
   const ollamaNumCtx = aiProvider === 'ollama'
     ? positiveInteger(env.OLLAMA_NUM_CTX, 2048, 'OLLAMA_NUM_CTX')
     : 2048;
@@ -118,7 +182,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
       throw new Error('OPENAI_MODEL must not be empty when AI_PROVIDER=openai.');
     }
   } else if (aiProvider === 'groq') {
-    if (!groqApiKey.trim()) {
+    if (groqApiKeys.length === 0) {
       throw new Error('GROQ_API_KEY is required when AI_PROVIDER=groq.');
     }
     if (!groqAiModel.trim()) {
@@ -148,6 +212,7 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
     openAiApiKey,
     openAiModel,
     groqApiKey,
+    ...(groqApiKeys.length ? { groqApiKeys } : {}),
     groqAiModel,
     ollamaBaseUrl,
     ollamaModel,
@@ -157,7 +222,19 @@ export function loadAiConfig(env: NodeJS.ProcessEnv = process.env): AiProviderSe
     ollamaPlanningTimeoutMs,
     ollamaResponseTimeoutMs,
     ollamaMaxConcurrent,
+    ...(backupAiProvider
+      ? {
+          backupAiProvider,
+          backupAiModel,
+          ...(backupAiApiKey ? { backupAiApiKey } : {}),
+          ...(backupAiBaseUrl ? { backupAiBaseUrl } : {}),
+        }
+      : {}),
   };
+}
+
+export function loadFlowComplete(env: NodeJS.ProcessEnv = process.env) {
+  return env.FLOW_COMPLETE?.trim().toLowerCase() === 'true';
 }
 
 export const config = {
@@ -169,6 +246,7 @@ export const config = {
   redisHost: process.env.REDIS_HOST ?? '127.0.0.1',
   redisPort: Number(process.env.REDIS_PORT ?? 6379),
   appName: process.env.APP_NAME ?? 'vicoAI',
+  flowComplete: loadFlowComplete(),
   appBaseUrl,
   appTimeZone,
   bookingTimeWindows,
@@ -177,6 +255,7 @@ export const config = {
   embeddingModel: process.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
   whatsappApiVersion: process.env.WHATSAPP_API_VERSION ?? 'v25.0',
   whatsappPhoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID ?? '',
+  humanReviewWhatsAppNumber: process.env.HUMAN_REVIEW_WHATSAPP_NUMBER ?? '',
   whatsappBusinessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ?? '',
   whatsappWebhookSecret: process.env.WHATSAPP_WEBHOOK_SECRET ?? '',
   whatsappVerifyToken: process.env.WHATSAPP_VERIFY_TOKEN ?? '',

@@ -15,6 +15,10 @@ import {
 } from '../src/modules/ai/provider.js';
 import { OpenAIService } from '../src/modules/ai/openai.service.js';
 import { GroqService } from '../src/modules/ai/groq.service.js';
+import {
+  callModelWithRetry,
+  ModelCallError,
+} from '../src/modules/ai/provider/retry.js';
 
 const ollamaSettings: AiProviderSettings = {
   aiProvider: 'ollama',
@@ -32,6 +36,91 @@ const ollamaSettings: AiProviderSettings = {
   ollamaMaxConcurrent: 1,
 };
 
+test('retries a transient model connection error and succeeds', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  const events: Array<{ status: string; attempt: number }> = [];
+  const result = await callModelWithRetry(async () => {
+    calls += 1;
+    if (calls === 1) {
+      const error = new Error('Connection error.');
+      error.name = 'APIConnectionError';
+      throw error;
+    }
+    return 'reply';
+  }, {
+    stage: 'customer_reply',
+    sleep: async (delay) => { delays.push(delay); },
+    random: () => 0,
+    onEvent: ({ status, attempt }) => { events.push({ status, attempt }); },
+  });
+
+  assert.equal(result, 'reply');
+  assert.equal(calls, 2);
+  assert.deepEqual(delays, [1_000]);
+  assert.deepEqual(events, [
+    { status: 'started', attempt: 1 },
+    { status: 'retrying', attempt: 1 },
+    { status: 'started', attempt: 2 },
+    { status: 'completed', attempt: 2 },
+  ]);
+});
+
+test('stops after three retries and reports model unavailability with the original cause', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  const cause = Object.assign(new Error('Socket reset'), { code: 'ECONNRESET' });
+
+  await assert.rejects(
+    callModelWithRetry(async () => {
+      calls += 1;
+      throw cause;
+    }, {
+      stage: 'planning',
+      sleep: async (delay) => { delays.push(delay); },
+      random: () => 0,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ModelCallError);
+      assert.equal(error.code, 'MODEL_UNAVAILABLE');
+      assert.equal(error.stage, 'planning');
+      assert.equal(error.attempts, 4);
+      assert.equal(error.retries, 3);
+      assert.equal(error.cause, cause);
+      assert.match(error.message, /connection error after 3 retries/i);
+      return true;
+    },
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(delays, [1_000, 2_000, 4_000]);
+});
+
+test('does not retry a permanent authentication error', async () => {
+  let calls = 0;
+  const delays: number[] = [];
+  const invalidKey = Object.assign(new Error('Invalid API key'), { status: 401 });
+
+  await assert.rejects(
+    callModelWithRetry(async () => {
+      calls += 1;
+      throw invalidKey;
+    }, {
+      stage: 'synthesis',
+      sleep: async (delay) => { delays.push(delay); },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ModelCallError);
+      assert.equal(error.code, 'MODEL_CALL_FAILED');
+      assert.equal(error.attempts, 1);
+      assert.equal(error.cause, invalidKey);
+      assert.match(error.message, /Invalid API key/);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(delays, []);
+});
+
 test('uses Vico identity, tool-result evidence, and model-led tool selection instructions', () => {
   assert.match(AI_SYSTEM_PROMPT, /You are Vico/);
   assert.match(AI_SYSTEM_PROMPT, /MR VYQOR LAB/);
@@ -39,6 +128,10 @@ test('uses Vico identity, tool-result evidence, and model-led tool selection ins
   assert.match(AI_SYSTEM_PROMPT, /I'll ask the team shortly and they will get back to you/);
   assert.match(AI_SYSTEM_PROMPT, /Wilfred will get back to you shortly/);
   assert.match(AI_SYSTEM_PROMPT, /https:\/\/vyqor\.co\.ke/);
+  assert.match(AI_SYSTEM_PROMPT, /speak naturally as part of the organization/);
+  assert.match(AI_SYSTEM_PROMPT, /State verified facts directly and confidently/);
+  assert.match(AI_SYSTEM_PROMPT, /Do not narrate how you found them/);
+  assert.match(AI_SYSTEM_PROMPT, /do not force the link into every answer/);
   assert.match(AI_SYSTEM_PROMPT, /A successful empty result means no matching records were found/);
   assert.match(AI_SYSTEM_PROMPT, /Never bypass backend security or approval controls/);
   assert.match(
@@ -50,6 +143,7 @@ test('uses Vico identity, tool-result evidence, and model-led tool selection ins
     userId: 'user-1',
     message: 'Did Austin send me anything?',
     context: ['Austin is a work contact.'],
+    organizationalKnowledge: ['MR VYQOR LAB builds e-commerce engines.'],
     availableTools: [{
       name: 'gmail_search',
       description: 'Search Gmail messages.',
@@ -73,6 +167,9 @@ test('uses Vico identity, tool-result evidence, and model-led tool selection ins
   assert.match(prompt.system, /Search Gmail messages/);
   assert.match(prompt.system, /choose calendar_scheduling_lookup/);
   assert.match(prompt.system, /do not create or modify any event until the user explicitly confirms/);
+  assert.match(prompt.system, /If organizational knowledge answers any part, do not select request_clarification/);
+  assert.match(prompt.user, /verifiedOrganizationalKnowledge/);
+  assert.match(prompt.user, /MR VYQOR LAB builds e-commerce engines/);
   assert.match(prompt.system, /not as confirmed attendee availability/);
 });
 
@@ -121,6 +218,25 @@ test('treats a blank legacy tool alias as omitted for a valid multiple-tool plan
       action: 'execute_tool',
       tool: '',
     })),
+    PlanningSchemaError,
+  );
+});
+
+test('ignores a blank optional tool alias on direct and otherwise valid single-tool plans', () => {
+  assert.deepEqual(
+    parsePlanningJson('{"action":"respond_directly","tool":""}'),
+    { action: 'respond_directly' },
+  );
+  const decision = parsePlanningJson(JSON.stringify({
+    action: 'execute_tool',
+    tool: '',
+    tools: [{ name: 'calendar_scheduling_lookup', arguments: { period: 'tomorrow' } }],
+  }));
+  assert.equal(decision.action, 'execute_tool');
+  assert.equal(decision.tool, undefined);
+  assert.equal(decision.tools?.[0]?.name, 'calendar_scheduling_lookup');
+  assert.throws(
+    () => parsePlanningJson('{"action":"execute_tool","tool":""}'),
     PlanningSchemaError,
   );
 });
@@ -246,8 +362,27 @@ test('loads Ollama defaults and validates selected provider settings', () => {
       ...ollamaSettings,
       aiProvider: 'groq',
       groqApiKey: 'test-groq-key',
+      groqApiKeys: ['test-groq-key'],
       groqAiModel: 'llama-3.1-8b-instant',
     },
+  );
+  assert.deepEqual(
+    loadAiConfig({
+      AI_PROVIDER: 'groq',
+      GROQ_API_KEY3: 'test-key-3',
+      GROQ_API_KEY1: 'test-key-1',
+      GROQ_API_KEY2: 'test-key-2',
+      GROQ_API_KEY4: 'test-key-4',
+      GROQ_API_KEY5: 'test-key-5',
+    }).groqApiKeys,
+    ['test-key-1', 'test-key-2', 'test-key-3', 'test-key-4', 'test-key-5'],
+  );
+  assert.deepEqual(
+    loadAiConfig({
+      AI_PROVIDER: 'groq',
+      GROQ_API_KEY1: 'test-numbered-key',
+    }).groqApiKey,
+    'test-numbered-key',
   );
   assert.throws(
     () => loadAiConfig({
@@ -310,6 +445,7 @@ test('sends Groq planning and reply requests through its OpenAI-compatible API',
     ...ollamaSettings,
     aiProvider: 'groq',
     groqApiKey: 'test-groq-key',
+    groqApiKeys: ['test-groq-key'],
     groqAiModel: 'llama-3.1-8b-instant',
   });
   const planned = await provider.planRequest({
@@ -342,6 +478,80 @@ test('sends Groq planning and reply requests through its OpenAI-compatible API',
   assert.match(replyMessages[2]?.content ?? '', /Earlier note/);
   assert.match(replyMessages[3]?.content ?? '', /Derived context/);
   assert.match(replyMessages[4]?.content ?? '', /"calendar_lookup"/);
+});
+
+test('rotates Groq keys on quota responses and keeps using the succeeding key', async (t) => {
+  const authorizationHeaders: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const authorization = new Headers(init?.headers).get('authorization') ?? '';
+    authorizationHeaders.push(authorization);
+    if (authorization === 'Bearer test-groq-key-1') {
+      return Response.json({
+        error: {
+          message: 'Quota reached.',
+          type: 'tokens',
+          code: 'rate_limit_exceeded',
+        },
+      }, { status: 429 });
+    }
+    return Response.json({
+      choices: [{ message: { content: 'A helpful Groq response.' } }],
+    });
+  });
+
+  const provider = new GroqService({
+    ...ollamaSettings,
+    aiProvider: 'groq',
+    groqApiKey: 'test-groq-key-1',
+    groqApiKeys: ['test-groq-key-1', 'test-groq-key-2'],
+    groqAiModel: 'llama-3.1-8b-instant',
+  });
+  const first = await provider.generateReply({ userId: 'user-1', message: 'First request.' });
+  const second = await provider.generateReply({ userId: 'user-1', message: 'Second request.' });
+
+  assert.equal(first.content, 'A helpful Groq response.');
+  assert.equal(second.content, 'A helpful Groq response.');
+  assert.deepEqual(authorizationHeaders, [
+    'Bearer test-groq-key-1',
+    'Bearer test-groq-key-2',
+    'Bearer test-groq-key-2',
+  ]);
+});
+
+test('resets Groq rotation to the first key after every configured key is quota-limited', async (t) => {
+  const authorizationHeaders: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+    authorizationHeaders.push(new Headers(init?.headers).get('authorization') ?? '');
+    return Response.json({
+      error: {
+        message: 'Quota reached.',
+        type: 'tokens',
+        code: 'rate_limit_exceeded',
+      },
+    }, { status: 429 });
+  });
+  const provider = new GroqService({
+    ...ollamaSettings,
+    aiProvider: 'groq',
+    groqApiKey: 'test-groq-key-1',
+    groqApiKeys: ['test-groq-key-1', 'test-groq-key-2'],
+  });
+
+  await assert.rejects(
+    provider.generateReply({ userId: 'user-1', message: 'Request while all keys are limited.' }),
+    /429/,
+  );
+  await assert.rejects(
+    provider.generateReply({ userId: 'user-1', message: 'Request after rotation resets.' }),
+    /429/,
+  );
+
+  assert.deepEqual(authorizationHeaders, [
+    'Bearer test-groq-key-1',
+    'Bearer test-groq-key-2',
+    'Bearer test-groq-key-1',
+    'Bearer test-groq-key-2',
+  ]);
 });
 
 test('sends the original question, memory, and structured analysis to Ollama', async (t) => {

@@ -1,5 +1,5 @@
 import type { MemoryRecord } from '../memory/memory.service.js';
-import { extractDurationMinutes } from '../ai/booking-fields.js';
+import { extractDurationMinutes, isMeetingTimeProposal } from '../ai/booking-fields.js';
 
 export type IntentCategory =
   | 'calendar_lookup'
@@ -18,6 +18,22 @@ export type CustomerIntentCategory =
   | 'general'
   | 'out_of_scope_sensitive';
 
+export type CustomerIntent =
+  | 'sales_enquiry'
+  | 'pricing_question'
+  | 'demo_or_meeting_request'
+  | 'availability_question'
+  | 'existing_client_support'
+  | 'payment_or_invoice_follow_up'
+  | 'project_status_or_deadline'
+  | 'contact_request'
+  | 'complaint'
+  | 'greeting_or_presence_check'
+  | 'thanks_or_acknowledgement'
+  | 'resend_link_or_file'
+  | 'general_services_question'
+  | 'unclear';
+
 export type ExtractedEntity = {
   original: string;
   kind: 'person' | 'organization' | 'event' | 'date' | 'location' | 'unknown';
@@ -31,6 +47,7 @@ export type IntelligenceDecision = {
   normalizedMessage: string;
   intent: IntentCategory;
   customerIntent: CustomerIntentCategory;
+  customerIntents: CustomerIntent[];
   projectStatusRequest: boolean;
   projectName?: string;
   tools: string[];
@@ -83,6 +100,42 @@ const SEARCH_STOP_WORDS = new Set([
   'or', 'so', 'than', 'there', 'you',
 ]);
 const GENERIC_PERSON_WORDS = new Set(['anyone', 'person', 'sender', 'somebody', 'someone', 'this', 'user']);
+
+const CUSTOMER_INTENT_PATTERNS: Array<[CustomerIntent, RegExp]> = [
+  ['payment_or_invoice_follow_up', /\b(?:payment|paid|invoice|receipt|bill|transaction|transfer|refund)\b/i],
+  ['project_status_or_deadline', /\b(?:status|progress|project update|deadline|due date|delivery date|go[- ]live|handover)\b/i],
+  ['complaint', /\b(?:third time|still waiting|not acceptable|unhappy|upset|disappointed|complain|complaint|where is my|lost (?:two|three|four|five|[2-9]) customers?|keeps? (?:logging|signing) me out)\b/i],
+  ['pricing_question', /\b(?:how much|price|pricing|cost|quote|quotation|budget|per month|what did you charge)\b/i],
+  ['availability_question', /\b(?:are|is|am)\s+(?:you|we|the team|wilfred)\s+(?:free|available|open)\b|\b(?:free|available|open)\b.{0,32}\b(?:today|tomorrow|tonight|on|at|this|next|morning|afternoon|evening)\b|\b(?:any|some|available)\s+(?:free\s+time|time\s+)?slots?\b|\b(?:any|some)\s+free\s+time\b|\b(?:available times?|availability|time slots?)\b|\bwhen is \w+ available\b|\b(?:attend|join|make it)\b.{0,60}\b(?:meeting|appointment|event)\b/i],
+  ['demo_or_meeting_request', /\b(?:demo|demonstration|show me how|come and show|come show|meet(?:ing)?|session|consultation|appointment|schedule|book(?:\s+a)?|set up a call|arrange a call|come (?:physically )?to (?:install|set up|set (?:it|the system) up)|(?:install|set up) (?:the )?(?:system|shop|outlet)|on[- ]site|in[- ]person visit|send someone to)\b/i],
+  ['existing_client_support', /\b(?:support|not working|doesn't work|does not work|issue|problem|bug|error|fix this|help with my|keeps? (?:logging|signing) me out|logs? me out|crash(?:es|ing)?|lost (?:two|three|four|five|[2-9]) customers?)\b/i],
+  ['contact_request', /\b(?:contact|phone number|email address|speak to|talk to|call me|please call|callback|call someone|reach (?:the )?team|talk with (?:the )?team)\b/i],
+  ['resend_link_or_file', /\b(?:resend|send (?:me )?(?:the )?(?:link|file|document|attachment) again|send it again|link again|file again)\b/i],
+  ['greeting_or_presence_check', /\b(?:hi|hello|hey|good morning|good afternoon|good evening)\b|\bare you there\b/i],
+  ['thanks_or_acknowledgement', /\b(?:thanks|thank you|much appreciated|got it|understood|i will get back to you)\b/i],
+  ['general_services_question', /\b(?:what do you (?:sell|do|offer)|what services|do you (?:develop|build|make|work with)|do you work with|can you build|can you develop)\b/i],
+  ['sales_enquiry', /\b(?:interested in|looking for|switch(?:ing)? to|need a|want a|we need|our business needs|looking to|add(?:ing)? (?:a )?(?:second|another) (?:shop|store|outlet|branch)|expand(?:ing)?)\b|\b(?:POS|point of sale|website|web app|e-commerce|ERP)\b/i],
+];
+
+export function detectCustomerIntents(message: string): CustomerIntent[] {
+  const detected = CUSTOMER_INTENT_PATTERNS.flatMap(([intent, pattern]) => {
+    const match = pattern.exec(message);
+    return match?.index === undefined ? [] : [{ intent, index: match.index }];
+  });
+  if (isMeetingTimeProposal(message)) {
+    detected.push({ intent: 'demo_or_meeting_request', index: 0 });
+  }
+  detected.sort((left, right) => left.index - right.index);
+  return detected.length ? detected.map(({ intent }) => intent) : ['unclear'];
+}
+
+export function hasNonSchedulingCustomerIntent(intents: CustomerIntent[]) {
+  return intents.some((intent) => ![
+    'demo_or_meeting_request',
+    'availability_question',
+    'unclear',
+  ].includes(intent));
+}
 
 function normalize(value: string) {
   return value
@@ -234,6 +287,7 @@ export class IntelligenceService {
     const normalizedMessage = normalize(message);
     const lower = normalizedMessage;
     const timeExpressions = extractTimeExpressions(message);
+    const customerIntents = detectCustomerIntents(message);
 
     const tools: string[] = [];
     let intent: IntentCategory = 'direct_conversation';
@@ -246,14 +300,18 @@ export class IntelligenceService {
       /\b(?:analy[sz]e|review|rewrite|draft|compose|prepare|respond|reply|summari[sz]e|explain)\b/i
         .test(message);
     const googleLookupSuppressed = explicitGoogleAccessProhibition || hypotheticalContentAnalysis;
-    const emailSource = /\b(in my|from my|on my)?\s*(emails?|gmail|inbox|messages?)\b/.test(lower) ||
+    const emailSource =
+      /\b(?:my|the)\s+(?:emails?|gmail|inbox|messages?)\b/.test(lower) ||
+      /\b(?:search|check|find|look(?:\s+through)?|read|review|summari[sz]e)\b.{0,80}\b(?:emails?|gmail|inbox|messages?)\b/.test(lower) ||
+      /\b(?:emails?|messages?)\b.{0,80}\b(?:from|about|containing|related to|sent by|received from)\b/.test(lower) ||
       /\bemail invitation(s)?\b|\binvitations?\b|\bdid anyone (send|email)\b/.test(lower) ||
       /\b(?:did|has|have)\b.{0,80}\b(?:send|email|share|invite|write)\b/.test(lower);
     const calendarSource = /\b(on my|in my)?\s*calendar\b/.test(lower);
-    const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,120}\b(?:meeting|session|appointment|event)\b|\b(?:meeting|appointment)\b.{0,100}\bwhen\s+(?:both|everyone|all)\b/i
+    const calendarScheduling = /\b(?:schedule|arrange|set up|book|plan)\b.{0,120}\b(?:meeting|consultation|session|appointment|event|call|demo)\b|\b(?:can|could|would)\s+we\s+(?:meet|talk|have\s+a\s+call)\b|\b(?:meeting|appointment|consultation|call)\b.{0,100}\bwhen\s+(?:both|everyone|all)\b/i
       .test(message);
     const asksPersonalSchedule = /\b(what|which|do i have|am i|show me)\b.*\b(meetings?|appointments?|events?|schedule|scheduled)\b/.test(lower);
-    const calendarAvailability = /\b(?:available|availability|free|open|slot|slots)\b|\bfree time\b|\bsuitable time\b|\b(?:attend|join|make it)\b.{0,80}\b(?:meeting|appointment|event)\b/.test(lower);
+    const calendarAvailability = customerIntents.includes('availability_question') ||
+      /\b(?:attend|join|make it)\b.{0,80}\b(?:meeting|appointment|event)\b/.test(lower);
     const slotRequest = /\b(?:any slot|available times?|what(?:'s| is) open|when can we (?:meet|talk)|when are you (?:free|available)|what times? (?:work|are available))\b/i.test(lower);
     const calendarEventDetails = /\b(?:details?|location|organizer|attendees?|participants?)\b.{0,80}\b(?:meeting|appointment|event)\b|\b(?:meeting|appointment|event)\b.{0,80}\b(?:details?|location|organizer|attendees?|participants?)\b/.test(lower);
     const asksCalendarLookup = calendarSource ||
@@ -262,8 +320,11 @@ export class IntelligenceService {
       /\banything\s+scheduled\b/.test(lower);
     const explicitBirthday = /\bbirthday\b|\bbday\b/.test(lower);
     const sensitiveRequest =
-      /\b(?:price|pricing|cost|payment|payments|paid|invoice|invoices|money|budget|salary|contract|contracts|agreement|agreements|dispute|disputes|legal|lawyer|attorney|refund|bank details|account number|password|passcode|private key|secret)\b/i
-        .test(message);
+      /\b(?:salary|bank details|account number|password|passcode|private key|secret|legal|lawyer|attorney|dispute|disputes)\b/i
+        .test(message) ||
+      /\b(?:price|pricing|cost)\b.{0,80}\b(?:contract|agreement)\b|\b(?:contract|agreement)\b.{0,80}\b(?:price|pricing|cost)\b/i
+        .test(message) ||
+      /\bwhat did you charge\s+[A-Z]/.test(message);
     const projectInformationRequest =
       /\b(?:project|deadline|due date|submission|submit|delivery|deliver|handover|launch|demo|go[\s-]?live|meeting|appointment|event|invoice|payment|proposal|timeline)\b/i
         .test(lower);
@@ -378,6 +439,7 @@ export class IntelligenceService {
       normalizedMessage,
       intent,
       customerIntent,
+      customerIntents,
       projectStatusRequest,
       ...(projectName ? { projectName } : {}),
       tools,

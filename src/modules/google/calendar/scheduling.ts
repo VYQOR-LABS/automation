@@ -14,7 +14,10 @@ export type SchedulingAvailabilityPeriod =
 export type SchedulingPreferences = {
   preferredTime?: string;
   dayPart?: 'morning' | 'afternoon' | 'evening';
+  preferenceText?: string;
 };
+
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export type SchedulingEvent = {
   id: string;
@@ -103,6 +106,7 @@ export function normalizeSchedulingQuery(query: string) {
 }
 
 export function parseSchedulingPreferences(message: string): SchedulingPreferences {
+  if (isCompoundSchedulingPreference(message)) return {};
   const time = /\b(?:around|about|near|at)?\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
   const preferredTime = time
     ? (() => {
@@ -121,6 +125,84 @@ export function parseSchedulingPreferences(message: string): SchedulingPreferenc
     ...(preferredTime ? { preferredTime } : {}),
     ...(dayPart ? { dayPart } : {}),
   };
+}
+
+export function isCompoundSchedulingPreference(message: string) {
+  const weekdays = new Set(
+    [...message.matchAll(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/gi)]
+      .map(([weekday]) => weekday!.toLowerCase()),
+  );
+  const dayParts = new Set(
+    [...message.matchAll(/\b(morning|afternoon|evening)\b/gi)]
+      .map(([dayPart]) => dayPart!.toLowerCase()),
+  );
+  return /\bor\b/i.test(message) && (weekdays.size > 1 || dayParts.size > 1);
+}
+
+function schedulingPreferenceClauses(preferenceText: string) {
+  const excludedWeekdays = new Set(
+    [...preferenceText.matchAll(/\b(?:not|except|excluding|but not)\s+(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/gi)]
+      .map(([, weekday]) => weekday!.toLowerCase()),
+  );
+  const clauses = preferenceText.split(/\bor\b/i).flatMap((clause) => {
+    const weekday = /\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/i.exec(clause)?.[1];
+    if (!weekday || excludedWeekdays.has(weekday.toLowerCase())) return [];
+    const dayPart = /\b(morning|afternoon|evening)\b/i.exec(clause)?.[1]?.toLowerCase() as
+      | 'morning'
+      | 'afternoon'
+      | 'evening'
+      | undefined;
+    const after = /\bafter\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i.exec(clause);
+    const before = /\bbefore\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i.exec(clause);
+    const clockMinute = (match: RegExpExecArray | null, defaultAfternoon: boolean) => {
+      if (!match) return undefined;
+      let hour = Number(match[1]);
+      if (hour < 1 || hour > 12) return undefined;
+      if (/p/i.test(match[3] ?? '') || !match[3] && defaultAfternoon && hour <= 7) hour += 12;
+      if (/a/i.test(match[3] ?? '') && hour === 12) hour = 0;
+      return hour * 60 + Number(match[2] ?? 0);
+    };
+    const start = after
+      ? clockMinute(after, true)
+      : dayPart
+        ? configuredMinutes(config.bookingTimeWindows[dayPart].start)
+        : undefined;
+    const end = before
+      ? clockMinute(before, false)
+      : dayPart
+        ? configuredMinutes(config.bookingTimeWindows[dayPart].end)
+        : undefined;
+    return [{
+      weekday: weekday.toLowerCase(),
+      ...(start !== undefined ? { start } : {}),
+      ...(end !== undefined ? { end } : {}),
+    }];
+  });
+  return { clauses, excludedWeekdays };
+}
+
+function filterSchedulingCandidates<T extends { date: string; time: string }>(
+  candidates: T[],
+  preferenceText: string | undefined,
+  timeZone: string,
+) {
+  if (!preferenceText?.trim()) return candidates;
+  const { clauses, excludedWeekdays } = schedulingPreferenceClauses(preferenceText);
+  if (clauses.length === 0 && excludedWeekdays.size === 0) return candidates;
+  return candidates.filter((candidate) => {
+    const candidateDate = new Date(`${candidate.date}T12:00:00.000Z`);
+    const weekday = new Intl.DateTimeFormat('en', { timeZone, weekday: 'long' })
+      .format(candidateDate)
+      .toLowerCase();
+    if (excludedWeekdays.has(weekday)) return false;
+    if (clauses.length === 0) return true;
+    const [hour, minute] = candidate.time.split(':').map(Number);
+    const candidateMinute = hour! * 60 + minute!;
+    return clauses.some((clause) =>
+      clause.weekday === weekday &&
+      (clause.start === undefined || candidateMinute > clause.start) &&
+      (clause.end === undefined || candidateMinute < clause.end));
+  });
 }
 
 export function getSchedulingPeriodDateBounds(
@@ -295,6 +377,11 @@ export function analyzeCalendarSchedulingEvents(
       left.time.localeCompare(right.time),
     );
   }
+  const filteredCandidateSlots = filterSchedulingCandidates(
+    candidateSlots,
+    preferences.preferenceText,
+    timeZone,
+  );
 
   const mostFrequentStartTimes = preferredMinutes.map((minuteOfDay) =>
     `${String(Math.floor(minuteOfDay / 60)).padStart(2, '0')}:${String(minuteOfDay % 60).padStart(2, '0')}`);
@@ -341,7 +428,7 @@ export function analyzeCalendarSchedulingEvents(
     } : {}),
     availabilityEventCount: availabilityEvents.filter((event) => event.status !== 'cancelled').length,
     availabilityEvents,
-    candidateSlots: candidateSlots.slice(0, 5),
+    candidateSlots: filteredCandidateSlots.slice(0, 5),
     conflicts: preferredTimeConflicts,
     availabilityMeaning: 'No calendar event overlaps the proposed interval; participant availability and personal working hours were not checked.',
   };

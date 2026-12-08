@@ -2,9 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { config } from '../../config.js';
+import { getSafeErrorDetails } from '../../lib/error-details.js';
 import { logger } from '../../lib/logger.js';
 import { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
 import { resolveWeekdayCalendarDate } from '../../modules/google/calendar/time-range.js';
+import { CustomerReplyValidationError } from '../../modules/whatsapp/compose-reply.js';
+import { ModelCallError } from '../../modules/ai/provider/retry.js';
+import { holdModelFailureForHuman } from './model-failure.js';
 import type { AppRouteContext } from './types.js';
 
 const listQuerySchema = z.object({
@@ -27,6 +31,7 @@ const runBodySchema = z.object({
 const conversationKeySchema = z.object({
   conversationKey: z.string().trim().min(1).max(255),
 }).strict();
+const heldMessageIdSchema = z.object({ id: z.string().uuid() }).strict();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -87,6 +92,8 @@ export async function registerDashboardRoutes(
     requireAppOwnerUserId,
     toolRegistry,
     conversationMemoryService,
+    actionGateway,
+    whatsappService,
   } = context;
   api.get('/api/dashboard/config', async (request, reply) => {
     if (!await authorizeDashboard(request, reply)) return;
@@ -210,7 +217,7 @@ export async function registerDashboardRoutes(
       } catch (error) {
         logger.error({
           executionId,
-          errorName: error instanceof Error ? error.name : 'UnknownError',
+          ...getSafeErrorDetails(error),
         }, 'dashboard.execution_events.failed');
         close();
         reply.raw.end();
@@ -273,11 +280,141 @@ export async function registerDashboardRoutes(
           ? { ...conversation.bookingState, date: resolvedDate }
           : conversation.bookingState,
       });
-    })).catch((error: unknown) => {
+    })).catch(async (error: unknown) => {
+      try {
+        await holdModelFailureForHuman({
+          error,
+          executionId,
+          ownerUserId: userId,
+          conversationKey,
+          customerMessage: message,
+          conversationMemoryService,
+        });
+      } catch (holdError) {
+        logger.error({
+          executionId,
+          errorName: holdError instanceof Error ? holdError.name : 'UnknownError',
+        }, 'dashboard.held_message_persistence_failed');
+      }
       logger.error({
         executionId,
         errorName: error instanceof Error ? error.name : 'UnknownError',
+        errorCode: error instanceof ModelCallError
+          ? error.code
+          : error instanceof Error && 'code' in error
+            ? String(error.code)
+            : undefined,
+        failureStage: error instanceof ModelCallError ? error.stage : undefined,
+        errorMessage: error instanceof Error ? error.message : 'Unknown execution failure.',
+        ...(error instanceof CustomerReplyValidationError
+          ? {
+              errorCode: error.code,
+              failedValidationDetails: error.failedValidationDetails,
+            }
+          : {}),
       }, 'dashboard.execution.failed');
+    });
+    return { executionId, status: 'accepted' };
+  });
+
+  api.get('/api/dashboard/held-messages', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const userId = await requireAppOwnerUserId();
+    return {
+      heldMessages: await conversationMemoryService.listHeldCustomerMessages(userId),
+    };
+  });
+
+  api.post('/api/dashboard/held-messages/:id/retry', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const { id } = heldMessageIdSchema.parse(request.params);
+    const userId = await requireAppOwnerUserId();
+    const held = await conversationMemoryService.getHeldCustomerMessage(userId, id);
+    if (!held) return reply.code(404).send({ error: 'held_message_not_found' });
+    if (!await conversationMemoryService.claimHeldCustomerMessage(userId, id)) {
+      return reply.code(409).send({ error: 'held_message_already_retrying' });
+    }
+
+    const executionId = randomUUID();
+    const conversation = await conversationMemoryService.prepareTurn(
+      userId,
+      held.conversationKey,
+      held.customerMessage,
+      config.appTimeZone,
+    );
+    await executionTrace.start({
+      executionId,
+      flowId: executionId,
+      message: held.customerMessage,
+      userId,
+    });
+    reply.code(202);
+    void Promise.resolve().then(() => aiOrchestrator.process({
+      executionId,
+      flowId: executionId,
+      userId,
+      message: held.customerMessage,
+      conversationKey: held.conversationKey,
+      conversationHistory: conversation.history,
+      conversationSummary: conversation.summary,
+      bookingState: conversation.bookingState,
+      executionTraceStarted: true,
+    }).then(async (result) => {
+      if (!isRecord(result) || typeof result.response !== 'string') {
+        throw new Error('Conversation reply was not generated.');
+      }
+      const resolvedDate = getResolvedWeekdayDate(result, held.customerMessage);
+      const customerPhone = held.conversationKey.startsWith('whatsapp-customer:')
+        ? held.conversationKey.slice('whatsapp-customer:'.length)
+        : '';
+      if (/^\d+$/.test(customerPhone)) {
+        await actionGateway.sendWhatsAppMessage({
+          to: customerPhone,
+          text: result.response,
+          conversationKey: held.conversationKey,
+          purpose: 'assistant_reply',
+        }, () => whatsappService.sendTextMessage(
+          customerPhone,
+          result.response,
+        ));
+      }
+      await conversationMemoryService.saveTurn({
+        ownerUserId: userId,
+        conversationKey: held.conversationKey,
+        customerMessage: held.customerMessage,
+        assistantReply: result.response,
+        bookingState: resolvedDate
+          ? { ...conversation.bookingState, date: resolvedDate }
+          : conversation.bookingState,
+      });
+      await conversationMemoryService.resolveHeldCustomerMessage(userId, id);
+    })).catch(async (error: unknown) => {
+      if (!(await holdModelFailureForHuman({
+        error,
+        executionId,
+        heldMessageId: id,
+        ownerUserId: userId,
+        conversationKey: held.conversationKey,
+        customerMessage: held.customerMessage,
+        conversationMemoryService,
+      }))) {
+        await conversationMemoryService.holdCustomerMessage({
+          id,
+          ownerUserId: userId,
+          conversationKey: held.conversationKey,
+          customerMessage: held.customerMessage,
+          reason: error instanceof Error ? error.message : 'Retry failed.',
+          executionId,
+        });
+      }
+      logger.error({
+        executionId,
+        heldMessageId: id,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        errorCode: error instanceof ModelCallError ? error.code : undefined,
+        failureStage: error instanceof ModelCallError ? error.stage : undefined,
+        errorMessage: error instanceof Error ? error.message : 'Retry failed.',
+      }, 'dashboard.held_message_retry_failed');
     });
     return { executionId, status: 'accepted' };
   });

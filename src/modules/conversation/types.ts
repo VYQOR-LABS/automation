@@ -17,6 +17,11 @@ export type ConversationContext = {
   bookingState: ConversationBookingState;
 };
 
+export type CustomerConversationContext = {
+  history: ConversationMessage[];
+  summary: string;
+};
+
 export const EMPTY_CONVERSATION_BOOKING_STATE: ConversationBookingState = {
   date: null,
   time: null,

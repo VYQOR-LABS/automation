@@ -213,6 +213,116 @@ test('executes a low-risk tool before Ollama and sends its structured result wit
   assert.equal(JSON.stringify(toolContext).includes('googleAccessToken'), false);
 });
 
+test('runs a sanitized multi-intent customer request through model-written composition', async () => {
+  const message = 'A hardware-shop owner paid a deposit last Friday through M-Pesa but has no receipt. The POS logs them out during a sale and they lost two customers today. They want to add a second shop, ask the cost and whether someone can set it up on site, say they are free Thursday morning or Friday but not Saturday, and ask for a callback on [REDACTED].';
+  const modelReply = 'I’m sorry the sign-outs interrupted sales; the team needs to confirm the deposit and investigate the issue. Adding another shop and an on-site visit need scoping before we can quote, and we can’t confirm a visit yet. I can’t place a call from here, but the team’s official contact details are at https://vyqor.co.ke.';
+  const generatedRequests: Array<{ message: string; systemPrompt?: string }> = [];
+  let planningCalls = 0;
+  const provider: AiProvider = {
+    async planRequest(input) {
+      planningCalls += 1;
+      return {
+        provider: 'test',
+        model: 'test-model',
+        raw: '{"action":"respond_directly"}',
+        decision: { action: 'respond_directly' },
+      };
+    },
+    async generateReply(input) {
+      generatedRequests.push({
+        message: input.message,
+        ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+      });
+      return { provider: 'test', model: 'test-model', content: modelReply };
+    },
+  };
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry: new ToolRegistry(),
+    approvalService: new ApprovalService(true),
+    aiProvider: provider,
+  });
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    message,
+    conversationKey: 'sanitized-composite-customer-test',
+    conversationHistory: [
+      { role: 'user', content: 'I operate several hardware outlets and need a POS system.' },
+      { role: 'assistant', content: 'We can discuss a solution for your shops.' },
+    ],
+  });
+
+  assert.equal(planningCalls, 1);
+  assert.equal(generatedRequests.length, 2);
+  assert.equal(result.fallbackUsed, false);
+  assert.match(result.response, /confirm the deposit/i);
+  assert.match(result.response, /need scoping/i);
+  assert.match(result.response, /can’t place a call/i);
+  assert.match(result.response, /Powered by Vico AI/);
+  assert.doesNotMatch(result.response, /\[REDACTED\]|Thursday|Friday/);
+  const compositionInput = JSON.parse(generatedRequests[1]!.message) as {
+    situationBrief: {
+      detectedIntents: string[];
+      recentConversation: Array<{ role: string; content: string }>;
+      outcomes: Array<{ intent: string; outcome: string; needsTeamConfirmation?: string }>;
+    };
+  };
+  for (const intent of [
+    'payment_or_invoice_follow_up',
+    'existing_client_support',
+    'complaint',
+    'sales_enquiry',
+    'pricing_question',
+    'demo_or_meeting_request',
+    'availability_question',
+    'contact_request',
+  ]) {
+    assert.ok(compositionInput.situationBrief.detectedIntents.includes(intent), `missing intent: ${intent}`);
+  }
+  assert.equal(compositionInput.situationBrief.recentConversation.length, 2);
+  assert.ok(compositionInput.situationBrief.outcomes.some((outcome) =>
+    outcome.intent === 'payment_or_invoice_follow_up' &&
+    outcome.needsTeamConfirmation?.includes('payment')));
+  assert.ok(compositionInput.situationBrief.outcomes.some((outcome) =>
+    outcome.intent === 'pricing_question' && outcome.outcome === 'unknown'));
+});
+
+test('uses a validated AI synthesis when all customer-composer attempts are empty', async () => {
+  let generationCount = 0;
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry: new ToolRegistry(),
+    approvalService: new ApprovalService(true),
+    aiProvider: {
+      async planRequest() {
+        return {
+          provider: 'test',
+          model: 'test-model',
+          raw: '{"action":"respond_directly"}',
+          decision: { action: 'respond_directly' },
+        };
+      },
+      async generateReply() {
+        generationCount += 1;
+        return {
+          provider: 'test',
+          model: 'test-model',
+          content: generationCount === 1 ? 'We can help with that.' : '',
+        };
+      },
+    },
+  });
+
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    message: 'Can your POS support more than one shop?',
+    conversationKey: 'empty-composer-recovery',
+  });
+
+  assert.equal(generationCount, 5);
+  assert.match(result.response, /^We can help with that\.\n— Powered by Vico AI$/);
+});
+
 test('reports successful empty calendar results without asking the model to infer access state', async () => {
   const toolRegistry = new ToolRegistry();
   toolRegistry.register({
@@ -631,6 +741,90 @@ test('Ollama failure for Gmail uses a context-aware Gmail fallback', async () =>
   assert.doesNotMatch(result.response, /calendar/i);
 });
 
+test('repairs a synthesis response that fails validation before using the grounded fallback', async () => {
+  const toolRegistry = new ToolRegistry();
+  toolRegistry.register({
+    name: 'gmail_search',
+    description: 'Search Gmail.',
+    risk: 'low',
+    execute: async () => ({
+      tool: 'gmail_search',
+      success: true,
+      data: { messages: [], retrieval: { messageCount: 0, failedMessageCount: 0, failedQueryCount: 0 } },
+    }),
+  });
+
+  const synthesisInputs: Array<Parameters<AiProvider['generateReply']>[0]> = [];
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry,
+    approvalService: new ApprovalService(true),
+    aiProvider: {
+      planRequest: plannedTool('gmail_search'),
+      async generateReply(input) {
+        synthesisInputs.push(input);
+        return {
+          provider: 'test',
+          model: 'synthesis-test',
+          content: synthesisInputs.length === 1
+            ? 'I can help with that.'
+            : "I couldn't find any relevant emails about the retail POS consultation.",
+        };
+      },
+    },
+  });
+
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    message: 'Find emails from Brian about the retail POS consultation.',
+  });
+
+  assert.equal(synthesisInputs.length, 2);
+  assert.match(synthesisInputs[1]?.systemPrompt ?? '', /retrievalOutcomesSupported/);
+  assert.match(result.response, /couldn't find any relevant emails/i);
+});
+
+test('uses the validated grounded fallback after bounded semantic retries are exhausted', async () => {
+  const toolRegistry = new ToolRegistry();
+  toolRegistry.register({
+    name: 'gmail_search',
+    description: 'Search Gmail.',
+    risk: 'low',
+    execute: async () => ({
+      tool: 'gmail_search',
+      success: true,
+      data: { messages: [], retrieval: { messageCount: 0, failedMessageCount: 0, failedQueryCount: 0 } },
+    }),
+  });
+
+  let generationCount = 0;
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry,
+    approvalService: new ApprovalService(true),
+    aiProvider: {
+      planRequest: plannedTool('gmail_search'),
+      async generateReply() {
+        generationCount += 1;
+        return {
+          provider: 'test',
+          model: 'synthesis-test',
+          content: 'I can help with that.',
+        };
+      },
+    },
+  });
+
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    message: 'Find emails from Brian about the retail POS consultation.',
+  });
+
+  assert.equal(generationCount, 3);
+  assert.equal(result.model, 'validated-contextual-fallback');
+  assert.match(result.response, /couldn't find any emails/i);
+});
+
 test('cross-source analysis links a meeting request to a recurring calendar event by exact date', () => {
   const question = 'Check my recent emails and calendar events. Find the closest upcoming event related to a meeting, task or commitment in my emails.';
   const email = interpretGmailMessage({
@@ -1022,6 +1216,40 @@ test('availability summary recognizes scheduled activity on the requested weekda
   assert.equal(summary.isFree, false);
 });
 
+test('availability summary preserves multiple requested weekday windows and verified candidate slots', () => {
+  const summary = createComposeReplySummary(
+    'I need a call this week, Wednesday after 4 or Thursday morning, not Friday.',
+    [{
+    tool: 'calendar_scheduling_lookup',
+    success: true,
+    data: {
+      query: {
+        timeZone: 'Africa/Nairobi',
+        availabilityStartDate: '2026-12-07',
+        availabilityEndDate: '2026-12-13',
+      },
+      retrieval: { availabilityStatus: 'completed' },
+      availabilityEvents: [{
+        start: '2026-12-09T09:00:00+03:00',
+        end: '2026-12-09T10:00:00+03:00',
+      }],
+      candidateSlots: [{
+        date: '2026-12-10',
+        time: '09:00',
+        durationMinutes: 30,
+      }],
+    },
+  }],
+    undefined,
+    availabilityTestNow,
+  );
+
+  assert.equal(summary.intent, 'calendar_scheduling');
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.resolvedDate, undefined);
+  assert.deepEqual(summary.alternatives, ['Thursday, 10 December at 9 AM Nairobi time']);
+});
+
 test('calendar availability summary checks the requested weekday in a period query', () => {
   const summary = createComposeReplySummary('Any slot next week Tuesday?', [{
     tool: 'calendar_lookup',
@@ -1097,6 +1325,35 @@ test('empty calendar lookup gives a definite free answer for a requested week wi
   assert.equal(summary.requestedTime, 'next week');
 });
 
+test('a successful empty calendar lookup establishes free availability despite an incomplete scheduling lookup', () => {
+  const summary = createComposeReplySummary('Any slot next week Tuesday?', [{
+    tool: 'calendar_scheduling_lookup',
+    success: true,
+    data: {
+      query: {
+        availabilityPeriod: 'next_week',
+        timeZone: 'Africa/Nairobi',
+      },
+      retrieval: {
+        availabilityStatus: 'failed',
+      },
+    },
+  }, {
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        period: 'next_week',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+    },
+  }], undefined, availabilityTestNow);
+
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.lookupStatus, 'completed');
+});
+
 test('calendar events on other weekdays do not make the requested Tuesday unavailable', () => {
   const summary = createComposeReplySummary('Any slot next week Tuesday?', [{
     tool: 'calendar_lookup',
@@ -1126,6 +1383,93 @@ test('failed availability lookup remains unknown instead of reporting free', () 
   }], undefined, availabilityTestNow);
 
   assert.equal(summary.isFree, null);
+});
+
+test('an empty upcoming calendar lookup establishes availability for a requested future time', () => {
+  const summary = createComposeReplySummary('Are you free tomorrow at 10 AM?', [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        period: 'upcoming',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+    },
+  }], undefined, availabilityTestNow);
+
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.lookupStatus, 'completed');
+});
+
+test('an empty calendar response for an unrelated date range does not establish availability', () => {
+  const summary = createComposeReplySummary('Are you free tomorrow at 10 AM?', [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        period: 'last_week',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+    },
+  }], undefined, availabilityTestNow);
+
+  assert.equal(summary.isFree, null);
+  assert.equal(summary.lookupStatus, 'unknown');
+});
+
+test('a proposed meeting time uses the checked calendar date and requested time', () => {
+  const summary = createComposeReplySummary('We should do it at 10AM.', [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        startDate: '2026-12-15',
+        endDate: '2026-12-15',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+    },
+  }], {
+    date: '2026-12-15',
+    time: '10:00',
+    durationMinutes: 30,
+    meetingType: null,
+    status: 'none',
+  }, availabilityTestNow, [{
+    role: 'assistant',
+    content: "I'll confirm Tuesday 15 December with the team and get back to you.",
+  }]);
+
+  assert.equal(summary.intent, 'availability_booking');
+  assert.match(summary.requestedTime ?? '', /^Tuesday at 10 AM$/i);
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.lookupStatus, 'completed');
+});
+
+test('a past proposed meeting time is never reported as available', () => {
+  const summary = createComposeReplySummary('We should do it at 10AM.', [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        startDate: '2026-12-08',
+        endDate: '2026-12-08',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+    },
+  }], {
+    date: '2026-12-08',
+    time: '10:00',
+    durationMinutes: 30,
+    meetingType: null,
+    status: 'proposed',
+  }, new Date('2026-12-08T12:00:00+03:00'));
+
+  assert.equal(summary.isFree, null);
+  assert.equal(summary.requestedTimePassed, true);
 });
 
 test('meeting availability fallback asks the user to choose between plausible customer emails', () => {

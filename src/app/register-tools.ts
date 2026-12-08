@@ -6,6 +6,7 @@ import { interpretCalendarEvent } from '../modules/google/calendar/event-interpr
 import {
   analyzeCalendarSchedulingEvents,
   getSchedulingPeriodDateBounds,
+  isCompoundSchedulingPreference,
   normalizeSchedulingQuery,
   parseSchedulingPreferences,
   type SchedulingAvailabilityPeriod,
@@ -392,7 +393,9 @@ export function registerAppTools(
       const periodBounds = input.date
         ? { startDate: String(input.date), endDate: String(input.date) }
         : getSchedulingPeriodDateBounds(period, timeZone, now);
-      const extractedPreferences = parseSchedulingPreferences(String(input.preferenceText ?? ''));
+      const preferenceText = String(input.preferenceText ?? '');
+      const compoundPreference = isCompoundSchedulingPreference(preferenceText);
+      const extractedPreferences = parseSchedulingPreferences(preferenceText);
       const dayPart: 'morning' | 'afternoon' | 'evening' | undefined =
         input.dayPart === 'morning'
         ? 'morning'
@@ -403,10 +406,11 @@ export function registerAppTools(
             : undefined;
       const preferences = {
         ...extractedPreferences,
-        ...(typeof input.preferredTime === 'string'
+        ...(!compoundPreference && typeof input.preferredTime === 'string'
           ? { preferredTime: input.preferredTime }
           : {}),
-        ...(dayPart ? { dayPart } : {}),
+        ...(!compoundPreference && dayPart ? { dayPart } : {}),
+        ...(preferenceText ? { preferenceText } : {}),
       };
       const settled = await Promise.allSettled([
         query

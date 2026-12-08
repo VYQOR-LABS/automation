@@ -3,6 +3,7 @@ import { and, desc, eq, gt, gte, ilike, lte, or, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { executionTraceEvents, executionTraces } from '../../db/schema.js';
 import { redactProviderSecrets } from '../ai/provider.js';
+import { VERIFIED_ORGANIZATION_CONTACT_EMAIL } from '../organization/organizational-knowledge.js';
 
 export type ExecutionStageEvent = {
   stage: string;
@@ -47,7 +48,10 @@ function safeTraceValue(value: unknown, key = '', depth = 0): unknown {
   if (typeof value === 'string') {
     const redacted = redactProviderSecrets(value)
       .replace(/("(?:body|bodyText|rawBody|emailBody|snippet)"\s*:\s*")(?:(?:\\.)|[^"\\])*(")/gi, '$1[OMITTED]$2')
-      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[EMAIL_REDACTED]');
+      .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, (email) =>
+        email.toLowerCase() === VERIFIED_ORGANIZATION_CONTACT_EMAIL
+          ? email
+          : '[EMAIL_REDACTED]');
     return redacted.length > 100_000
       ? `${redacted.slice(0, 100_000)}[TRUNCATED: trace string exceeds 100KB]`
       : redacted;

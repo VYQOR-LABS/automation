@@ -3,8 +3,10 @@ import { z } from 'zod';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { GoogleAuthError, GOOGLE_SCOPES } from '../../modules/google/google.service.js';
+import { customerConversationKey } from '../../modules/conversation/conversation-memory.service.js';
 import { getGoogleRequestUrl } from '../../modules/google/google-api-logger.js';
 import { googleFailure, getOAuthStateCookie, buildOAuthStateCookie } from './shared.js';
+import { holdModelFailureForHuman } from './model-failure.js';
 import type { AppRouteContext } from './types.js';
 
 export async function registerMessageIngestRoute(api: FastifyInstance, context: AppRouteContext) {
@@ -20,7 +22,9 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
     calendarService,
     gmailService,
     whatsappService,
+    actionGateway,
     bookingConversationService,
+    conversationMemoryService,
     approvalService,
     toolRegistry,
     validationErrorResponse,
@@ -113,32 +117,78 @@ export async function registerMessageIngestRoute(api: FastifyInstance, context: 
         content: data.content,
       });
       const ownerUserId = await requireAppOwnerUserId();
-      const booking = await bookingConversationService.handleMessage({
+      const conversationKey = customerConversationKey(data.phone);
+      const conversation = await conversationMemoryService.prepareCustomerTurn(
         ownerUserId,
-        senderPhone: data.phone,
-        message: data.content,
-        ...(data.messageId ? { messageId: data.messageId } : {}),
-      });
-      if (booking.handled) {
-        if (booking.response) {
-          await whatsappService.sendTextMessage(data.phone, booking.response);
+        conversationKey,
+      );
+      try {
+        const booking = await bookingConversationService.handleMessage({
+          ownerUserId,
+          senderPhone: data.phone,
+          message: data.content,
+          ...(data.messageId ? { messageId: data.messageId } : {}),
+        });
+        if (booking.handled) {
+          if (booking.response) {
+            await actionGateway.sendBookingWhatsAppMessage({
+              to: data.phone,
+              text: booking.response,
+              conversationKey,
+            }, () => whatsappService.sendTextMessage(data.phone, booking.response!));
+            if (!booking.duplicate) {
+              await conversationMemoryService.saveCustomerTurn({
+                ownerUserId,
+                conversationKey,
+                customerMessage: data.content,
+                assistantReply: booking.response,
+              });
+            }
+          }
+          return {
+            ...ingested,
+            ai: {
+              response: booking.response,
+              workflowStatus: booking.pending ? 'pending' : 'completed',
+              intent: 'calendar_scheduling',
+            },
+          };
         }
-        return {
-          ...ingested,
-          ai: {
-            response: booking.response,
-            workflowStatus: booking.pending ? 'pending' : 'completed',
-            intent: 'calendar_scheduling',
-          },
-        };
+        const processed = await aiOrchestrator.process({
+          userId: ownerUserId,
+          phone: data.phone,
+          message: data.content,
+          flowId: ingested.messageId,
+          conversationKey,
+          conversationHistory: conversation.history,
+          conversationSummary: conversation.summary,
+        });
+        if (typeof processed.response === 'string') {
+          await conversationMemoryService.saveCustomerTurn({
+            ownerUserId,
+            conversationKey,
+            customerMessage: data.content,
+            assistantReply: processed.response,
+          });
+        }
+        return { ...ingested, ai: processed };
+      } catch (error) {
+        if (await holdModelFailureForHuman({
+          error,
+          ownerUserId,
+          conversationKey,
+          customerMessage: data.content,
+          sender: data.phone,
+          conversationMemoryService,
+          whatsappService,
+        })) {
+          return {
+            ...ingested,
+            ai: { status: 'held_for_human_reply' },
+          };
+        }
+        throw error;
       }
-      const processed = await aiOrchestrator.process({
-        userId: ownerUserId,
-        phone: data.phone,
-        message: data.content,
-        flowId: ingested.messageId,
-      });
-      return { ...ingested, ai: processed };
     },
   );
 

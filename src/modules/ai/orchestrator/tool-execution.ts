@@ -1,5 +1,6 @@
 import { logger } from '../../../lib/logger.js';
 import { config } from '../../../config.js';
+import { isPendingMeetingTimeProposal } from '../booking-fields.js';
 import {
   getRelativeCalendarDateRange,
   resolveWeekdayCalendarDate,
@@ -78,6 +79,12 @@ function localDateString(date: Date, timeZone: string) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+function isValidCalendarDate(value: string | undefined): value is string {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 function getRelativeCalendarDate(message: string, timeZone: string, now = new Date()) {
   const weekdayNames = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
   const nextWeekday = /\bnext\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.exec(message);
@@ -123,6 +130,7 @@ export function resolveCalendarScope(
   arguments_: Record<string, unknown>,
   timeZone: string,
   now = new Date(),
+  contextDate?: string,
 ) {
   const resolved = { ...arguments_ };
   const adjustments: string[] = [];
@@ -189,7 +197,15 @@ export function resolveCalendarScope(
                             : /\btoday\b/i.test(message) ? 'today'
                               : /\b(?:closest|nearest|upcoming)\b/i.test(message) ? 'upcoming'
                                 : undefined;
-    if (relativeDate) {
+    const hasNewDateReference =
+      /\b(?:today|tomorrow|yesterday|this weekend|this week|next week|last week|this month|next month|last month)\b/i
+        .test(message);
+    if (isValidCalendarDate(contextDate) && !hasNewDateReference && !requestedPeriod) {
+      resolved.startDate = contextDate;
+      resolved.endDate = contextDate;
+      delete resolved.period;
+      adjustments.push('used_pending_booking_date');
+    } else if (relativeDate) {
       resolved.startDate = relativeDate;
       resolved.endDate = relativeDate;
       delete resolved.period;
@@ -396,6 +412,14 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
     output: Record<string, unknown>;
   }> = [];
   const explicitTimeZone = getExplicitTimeZone(request.message);
+  const pendingBookingDate =
+    isPendingMeetingTimeProposal(
+      request.message,
+      request.bookingState,
+      request.conversationHistory,
+    )
+      ? request.bookingState?.date ?? undefined
+      : undefined;
   const calendarTimeZone = selectedTools.some(({ name }) =>
     name === 'calendar_lookup' || name === 'calendar_scheduling_lookup')
     ? await resolveCalendarTimeZone(request.userId, request.message, resolveUserTimeZone)
@@ -436,6 +460,8 @@ export async function executePlannedTools(options: ToolExecutionOptions): Promis
           request.message,
           withResolvedTimeZone.arguments,
           calendarTimeZone?.timeZone ?? config.appTimeZone,
+          new Date(),
+          pendingBookingDate,
         )
       : withResolvedTimeZone.name === 'calendar_scheduling_lookup'
         ? resolveSchedulingScope(

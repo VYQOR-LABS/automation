@@ -446,6 +446,97 @@ test('email event needing attention is planned and full content is available to 
   assert.match(result.response, /December 4/);
 });
 
+test('greetings and pricing questions do not run planner-selected Google lookups', async () => {
+  const calls: string[] = [];
+  const selected: string[] = [];
+  const result = await createOrchestrator(
+    makePlanner(calls, selected),
+    createRegistry({ calls }),
+  ).process({
+    userId: 'user-1',
+    message: 'Hi, how much is your POS?',
+  });
+
+  assert.deepEqual(selected, ['calendar_lookup']);
+  assert.deepEqual(calls, ['planner', 'synthesis']);
+  assert.match(result.response, /Here is what I found/);
+});
+
+test('availability request keeps Calendar and rejects an unrequested Gmail lookup', async () => {
+  const calls: string[] = [];
+  const decision: AiPlanningDecision = {
+    action: 'execute_multiple_tools',
+    tools: [
+      { name: 'calendar_lookup', arguments: { period: 'upcoming' }, priority: 1 },
+      {
+        name: 'gmail_search',
+        arguments: { query: 'Thursday at 3', requiresFullContent: true },
+        priority: 2,
+      },
+    ],
+  };
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: JSON.stringify(decision),
+        decision,
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return { provider: 'planner-test', model: 'synthesis-test', content: 'Thursday at 3 is available.' };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls }),
+  ).process({ userId: 'user-1', message: 'Are you free Thursday at 3?' });
+
+  assert.deepEqual(calls, ['planner', 'calendar', 'synthesis']);
+  assert.match(result.response, /Thursday at 3 is available/);
+});
+
+test('a recipient email address does not trigger a Gmail search', async () => {
+  const calls: string[] = [];
+  const decision: AiPlanningDecision = {
+    action: 'execute_tool',
+    tool: 'gmail_search',
+    tools: [{
+      name: 'gmail_search',
+      arguments: { query: 'daniel@example.com', requiresFullContent: true },
+      priority: 1,
+    }],
+  };
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: JSON.stringify(decision),
+        decision,
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return { provider: 'planner-test', model: 'synthesis-test', content: 'I will send it to that email address.' };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({ calls }),
+  ).process({
+    userId: 'user-1',
+    message: 'Please send the setup link to daniel@example.com.',
+  });
+
+  assert.deepEqual(calls, ['planner', 'synthesis']);
+  assert.match(result.response, /send it to that email address/);
+});
+
 test('project status checks Gmail and Calendar and uses the specified empty-results reply', async () => {
   const calls: string[] = [];
   const gmailInputs: Array<Record<string, unknown>> = [];
@@ -684,6 +775,60 @@ test('booking availability facts survive planner clarification and reach schedul
   assert.equal(schedulingInputs[0]?.durationMinutes, 15);
   assert.doesNotMatch(result.response, /how long should (?:the )?session be/i);
   assert.match(result.response, /15-minute/i);
+});
+
+test('a new time for a proposed meeting forces an exact-date calendar check', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const date = '2099-12-15';
+  const result = await createOrchestrator(
+    fixedPlanner({ action: 'respond_directly' }, calls),
+    createRegistry({ calls, calendarResult: 'empty', calendarInputs }),
+    async () => 'Africa/Nairobi',
+  ).process({
+    userId: 'owner-1',
+    message: 'We should do it at 10AM.',
+    conversationHistory: [{
+      role: 'assistant',
+      content: "I'll confirm Tuesday 15 December with the team and get back to you.",
+    }],
+    bookingState: {
+      date,
+      time: '10:00',
+      durationMinutes: 30,
+      meetingType: null,
+      status: 'none',
+    },
+  });
+
+  assert.deepEqual(calls.slice(0, 3), ['planner', 'calendar', 'synthesis']);
+  assert.equal(calendarInputs[0]?.startDate, date);
+  assert.equal(calendarInputs[0]?.endDate, date);
+  assert.equal(calendarInputs[0]?.timeZone, 'Africa/Nairobi');
+  assert.equal(result.intent, 'calendar_lookup');
+});
+
+test('a proposed meeting date that has passed is not checked or offered as available', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const result = await createOrchestrator(
+    fixedPlanner({ action: 'respond_directly' }, calls),
+    createRegistry({ calls, calendarInputs }),
+  ).process({
+    userId: 'owner-1',
+    message: 'We should do it at 10AM.',
+    bookingState: {
+      date: '2000-12-15',
+      time: '10:00',
+      durationMinutes: 30,
+      meetingType: null,
+      status: 'proposed',
+    },
+  });
+
+  assert.deepEqual(calls, ['planner']);
+  assert.equal(calendarInputs.length, 0);
+  assert.match(result.response, /suggested meeting time has already passed/i);
 });
 
 test('a stated noon is not requested again when the planner asks for a time', async () => {

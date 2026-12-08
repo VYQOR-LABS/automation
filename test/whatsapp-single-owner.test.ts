@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
 import { buildApp } from '../src/app.js';
+import type { AiProvider } from '../src/modules/ai/provider.js';
+import { ConversationMemoryService } from '../src/modules/conversation/conversation-memory.service.js';
+import { ExecutionTraceService } from '../src/modules/observability/execution-trace.service.js';
 import { WhatsAppService } from '../src/modules/whatsapp/whatsapp.service.js';
 
 const webhookSecret = 'test-webhook-secret';
@@ -38,13 +41,41 @@ function webhookPayload(
 }
 
 function createTestApp(options: { accountIdsConfigured?: boolean } = {}) {
+  const whatsappService = new WhatsAppService(webhookSecret);
+  whatsappService.sendTextMessage = async () => ({ accepted: true });
+  const aiProvider: AiProvider = {
+    async planRequest() {
+      return {
+        provider: 'test',
+        model: 'test',
+        raw: '{"action":"respond_directly"}',
+        decision: { action: 'respond_directly' },
+      };
+    },
+    async generateReply() {
+      return { provider: 'test', model: 'test', content: 'Thanks for your message.' };
+    },
+  };
+  const executionTrace = new ExecutionTraceService();
+  executionTrace.start = async () => undefined;
+  executionTrace.record = async () => undefined;
+  executionTrace.update = async () => undefined;
   return buildApp({
     whatsappPhoneNumberId: options.accountIdsConfigured === false ? '' : phoneNumberId,
     whatsappBusinessAccountId:
       options.accountIdsConfigured === false ? '' : businessAccountId,
     whatsappWebhookSecret: webhookSecret,
     whatsappVerifyToken: 'test-verify-token',
+    aiProvider,
+    whatsappService,
+    ownerNameResolver: async () => 'Wilfred',
+    executionTrace,
     ownerUserIdResolver: async () => '00000000-0000-4000-8000-000000000001',
+    conversationMemoryService: new ConversationMemoryService({
+      load: async () => undefined,
+      saveTurn: async () => undefined,
+      clear: async () => undefined,
+    }),
     bookingConversationService: {
       handleMessage: async () => ({ handled: false }),
     },

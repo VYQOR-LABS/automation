@@ -86,12 +86,18 @@ To use Groq, configure its API key and model:
 
 ```dotenv
 AI_PROVIDER=groq
-GROQ_API_KEY=your-api-key
+GROQ_API_KEY1=your-first-api-key
+GROQ_API_KEY2=your-second-api-key
 GROQ_AI_MODEL=llama-3.3-70b-versatile
 ```
 
-`GROQ_API_KEY` is required only when Groq is selected. Groq uses its
-OpenAI-compatible chat completions API.
+Groq accepts `GROQ_API_KEY` as a single-key compatibility setting, or numbered
+`GROQ_API_KEY1`, `GROQ_API_KEY2`, and so on. It tries keys in numeric order and
+rotates to the next key when Groq returns HTTP 429 or a quota/rate-limit error.
+If every configured key is limited, the request fails explicitly and the next
+request starts again from the first key. Groq uses its OpenAI-compatible chat
+completions API. Key rotation does not bypass organization-level model quotas;
+keys belonging to the same organization can share those limits.
 
 ### AI orchestration and request flow logs
 
@@ -172,6 +178,20 @@ Consequently, model input and tool context in the inspector reflect the actual
 provider payload with these privacy redactions applied; do not use trace data
 as an unredacted source archive. Integration indicators show configuration
 presence only and do not claim a live connection test.
+
+### Booking action mode
+
+Set `FLOW_COMPLETE=false` (the default) while testing. Booking calendar writes
+and assistant/booking WhatsApp replies go through the action gateway; test mode
+records simulated actions in PostgreSQL and does not create Google events or
+send those replies to WhatsApp. Simulated online calendar events use a clearly
+fake `meet.google.test` link. Read-only calendar lookups continue to use Google.
+
+Do not set `FLOW_COMPLETE=true` until the remaining booking-flow phases and
+live integrations have been implemented and tested. The value is read at
+startup, so changing it requires restarting the service. Each startup logs the
+active `LIVE` or `TEST MODE` state. Apply the migration with `npm run db:migrate`
+before running in test mode so simulations can be persisted.
 
 ### Single-owner configuration
 

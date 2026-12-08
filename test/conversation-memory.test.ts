@@ -122,7 +122,11 @@ test('same-key follow-up keeps date and duration while changing the proposed tim
     provider: {
       async generateReply(input) {
         requests.push(input);
-        return { provider: 'test', model: 'test', content: 'Sure, 2:30pm works too.' };
+        return {
+          provider: 'test',
+          model: 'test',
+          content: "We're available tomorrow at 2:30pm Nairobi time. Would you like us to schedule?",
+        };
       },
     },
     userId: 'owner-1',
@@ -244,6 +248,38 @@ test('availability is not treated as booking consent, and yes only consents to c
     customerMessage: 'Is Wilfred available tomorrow at noon for 30 minutes?',
     assistantReply: 'We are available tomorrow at 12pm. Would you like us to schedule a meeting?',
     bookingState: proposal.bookingState,
+  });
+
+  test('a payment follow-up does not replace a pending meeting date with yesterday', async () => {
+    const memory = createMemory();
+    await memory.saveTurn({
+      ownerUserId: 'owner-1',
+      conversationKey: 'payment-follow-up',
+      customerMessage: 'Can we meet tomorrow at 10?',
+      assistantReply: 'Tomorrow at 10am works. Shall I book it?',
+      bookingState: {
+        date: '2026-12-08',
+        time: '10:00',
+        durationMinutes: 30,
+        meetingType: null,
+        status: 'proposed',
+      },
+    });
+
+    const payment = await memory.prepareTurn(
+      'owner-1',
+      'payment-follow-up',
+      'Wilfred are you there? I sent the payment yesterday',
+      timeZone,
+    );
+
+    assert.deepEqual(payment.bookingState, {
+      date: '2026-12-08',
+      time: '10:00',
+      durationMinutes: 30,
+      meetingType: null,
+      status: 'proposed',
+    });
   });
   const confirmation = await memory.prepareTurn(
     'owner-1',

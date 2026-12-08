@@ -5,6 +5,10 @@ import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { getCalendarLookupTimeRange } from '../google/calendar/time-range.js';
 import { extractDurationMinutes } from '../ai/booking-fields.js';
+import {
+  detectCustomerIntents,
+  hasNonSchedulingCustomerIntent,
+} from '../intelligence/intelligence.service.js';
 import type { ComposeReplySummary } from './compose-reply.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -165,6 +169,8 @@ type BookingConversationOptions = {
   composeReply?: (input: {
     customerMessage: string;
     summary: ComposeReplySummary;
+    draftResponse: string;
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
   }) => Promise<string>;
   resolveUserTimeZone?: (userId: string) => Promise<string | undefined>;
   now?: () => Date;
@@ -517,6 +523,12 @@ export class BookingConversationService {
       async (existing) => {
         let state = existing;
         const hadActiveState = Boolean(state && isActive(state));
+        if (
+          hadActiveState &&
+          hasNonSchedulingCustomerIntent(detectCustomerIntents(text))
+        ) {
+          return { state, result: { handled: false, pending: true } };
+        }
         if (state && isActive(state) && now.getTime() - Date.parse(state.lastUpdated) > this.expirationMs) {
           state = {
             ...state,
@@ -536,7 +548,16 @@ export class BookingConversationService {
             text.length <= 100
           );
           if (likelyReply) {
-            const response = 'That pending booking request expired. Please send the day, time of day, and session length again to start a new one.';
+            const response = await this.composeBookingResponse(text, {
+              intent: 'calendar_scheduling',
+              requestedTime: null,
+              isFree: null,
+              alternatives: [],
+              bookingStatus: 'expired',
+            }, 'That meeting request has expired. If you still want to meet, please share a new day, time, and duration.', [
+              ...this.getModelConversationHistory(state),
+              { role: 'user', content: text },
+            ]);
             const updated = {
               ...state,
               lastUpdated: now.toISOString(),
@@ -609,7 +630,10 @@ export class BookingConversationService {
               isFree: null,
               alternatives: [],
               bookingStatus: 'already_booked',
-            }, 'That session is already booked. If you need another one, tell me the day and time you have in mind.');
+            }, 'That session is already booked. If you need another one, tell me the day and time you have in mind.', [
+              ...this.getModelConversationHistory(state),
+              { role: 'user', content: text },
+            ]);
             return {
               state,
               result: {
@@ -647,17 +671,21 @@ export class BookingConversationService {
         }
 
         if (isRejection(text)) {
-          const response = state.stage === 'AWAITING_BOOKING_CONSENT'
-            ? 'No problem. Let us know if you would like to schedule a session later.'
-            : 'No problem — I won’t book that session.';
+          const nextState = {
+            ...state,
+            stage: 'IDLE' as const,
+            booking: { ...state.booking, status: 'cancelled' },
+            offeredSlots: [],
+            awaitingFields: [],
+            lastQuestion: undefined,
+          };
+          const response = await this.composeBookingResponse(text, {
+            ...this.createReplySummary(nextState, now),
+            bookingStatus: 'cancelled',
+          }, 'No problem. We will leave the meeting unbooked; the customer can ask to schedule another time whenever they are ready.', this.getModelConversationHistory(state));
           return {
             state: {
-              ...state,
-              stage: 'IDLE',
-              booking: { ...state.booking, status: 'cancelled' },
-              offeredSlots: [],
-              awaitingFields: [],
-              lastQuestion: undefined,
+              ...nextState,
               history: [...state.history, { role: 'assistant' as const, content: response, at: now.toISOString() }].slice(-MAX_HISTORY),
             },
             result: { handled: true, response },
@@ -932,7 +960,7 @@ export class BookingConversationService {
         bookingId: state.booking.id,
         errorName: error instanceof Error ? error.name : 'UnknownError',
       }, 'WhatsApp booking availability lookup failed');
-      const response = 'I couldn’t check my calendar just now, so I can’t confirm availability. Please try again in a moment.';
+      const response = 'I can’t confirm whether that time is open right now. Could you share another time that works for you?';
       return this.saveResponse(state, response, [], 'FAILED', now);
     }
   }
@@ -949,10 +977,24 @@ export class BookingConversationService {
     customerMessage: string,
     summary: ComposeReplySummary,
     draftResponse: string,
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [],
   ) {
-    return this.options.composeReply
-      ? this.options.composeReply({ customerMessage, summary })
-      : draftResponse;
+    if (!this.options.composeReply) {
+      throw new Error('Booking reply composition must be configured.');
+    }
+    return this.options.composeReply({
+      customerMessage,
+      summary,
+      draftResponse,
+      conversationHistory,
+    });
+  }
+
+  private getModelConversationHistory(state: BookingConversationState) {
+    return state.history.map(({ role, content }) => ({
+      role: role === 'customer' ? 'user' as const : 'assistant' as const,
+      content,
+    }));
   }
 
   private createReplySummary(state: BookingConversationState, now: Date): ComposeReplySummary {
@@ -1002,6 +1044,7 @@ export class BookingConversationService {
           now,
         )),
       bookingStatus: booking.status,
+      timeZone: booking.timezone,
       ...(booking.durationMinutes ? { durationMinutes: booking.durationMinutes } : {}),
       awaitingFields: state.awaitingFields,
     };
@@ -1033,6 +1076,7 @@ export class BookingConversationService {
       customerMessage,
       this.createReplySummary(nextState, now),
       draftResponse,
+      this.getModelConversationHistory(nextState),
     );
     const updated: BookingConversationState = {
       ...nextState,
@@ -1192,6 +1236,7 @@ export class BookingConversationService {
       customerMessage,
       this.createReplySummary(nextState, now),
       draftResponse,
+      this.getModelConversationHistory(state),
     );
     const updated: BookingConversationState = {
       ...nextState,

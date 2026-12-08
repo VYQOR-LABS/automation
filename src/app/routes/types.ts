@@ -9,6 +9,7 @@ import type { WhatsAppService } from '../../modules/whatsapp/whatsapp.service.js
 import type { BookingConversationService } from '../../modules/whatsapp/booking-conversation.service.js';
 import type { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
 import type { ConversationMemoryService } from '../../modules/conversation/conversation-memory.service.js';
+import type { ActionGateway } from '../../modules/actions/action-gateway.js';
 
 export type GoogleAuthServiceContract = Pick<
   GoogleAuthService,
@@ -30,10 +31,23 @@ export type AppRouteContext = {
   calendarService: CalendarService;
   gmailService: Pick<GmailService, 'listMessages' | 'getMessage' | 'sendMessage'>;
   whatsappService: WhatsAppService;
+  actionGateway: ActionGateway;
   bookingConversationService: Pick<BookingConversationService, 'handleMessage'>;
   approvalService: ApprovalService;
   toolRegistry: ToolRegistry;
   validationErrorResponse: Record<string, unknown>;
   executionTrace: ExecutionTraceService;
-  conversationMemoryService: Pick<ConversationMemoryService, 'prepareTurn' | 'saveTurn' | 'clear'>;
+  conversationMemoryService: Pick<
+    ConversationMemoryService,
+    | 'prepareTurn'
+    | 'saveTurn'
+    | 'prepareCustomerTurn'
+    | 'saveCustomerTurn'
+    | 'clear'
+    | 'holdCustomerMessage'
+    | 'listHeldCustomerMessages'
+    | 'getHeldCustomerMessage'
+    | 'resolveHeldCustomerMessage'
+    | 'claimHeldCustomerMessage'
+  >;
 };

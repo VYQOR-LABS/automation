@@ -5,6 +5,7 @@ import type { CalendarService } from '../src/modules/google/calendar.service.js'
 import {
   analyzeCalendarSchedulingEvents,
   getSchedulingPeriodDateBounds,
+  isCompoundSchedulingPreference,
   normalizeSchedulingQuery,
   parseSchedulingPreferences,
   type SchedulingEvent,
@@ -181,6 +182,36 @@ test('scheduling query and natural-language time preferences normalize without l
     getSchedulingPeriodDateBounds('next_week', 'Africa/Nairobi', now),
     { startDate: '2026-12-07', endDate: '2026-12-13' },
   );
+});
+
+test('compound weekday and time preferences retain only the requested free candidate windows', () => {
+  const preferenceText = 'Wednesday after 4 or Thursday morning, not Friday';
+  assert.equal(isCompoundSchedulingPreference(preferenceText), true);
+  assert.deepEqual(parseSchedulingPreferences(preferenceText), {});
+
+  const result = analyzeCalendarSchedulingEvents(
+    [],
+    [],
+    'Africa/Nairobi',
+    new Date('2026-12-07T06:00:00.000Z'),
+    'this_week',
+    { preferenceText },
+    30,
+  );
+  const candidateWeekdays = result.candidateSlots.map((slot) => ({
+    weekday: new Intl.DateTimeFormat('en', {
+      timeZone: 'Africa/Nairobi',
+      weekday: 'long',
+    }).format(new Date(`${slot.date}T12:00:00.000Z`)),
+    time: slot.time,
+  }));
+
+  assert.ok(candidateWeekdays.length > 0);
+  assert.ok(candidateWeekdays.every(({ weekday, time }) =>
+    weekday === 'Wednesday' && time > '16:00' ||
+    weekday === 'Thursday' && Number(time.slice(0, 2)) < 12));
+  assert.ok(candidateWeekdays.some(({ weekday }) => weekday === 'Wednesday'));
+  assert.ok(candidateWeekdays.some(({ weekday }) => weekday === 'Thursday'));
 });
 
 test('calendar scheduling analysis computes meeting times in the requested local timezone', () => {

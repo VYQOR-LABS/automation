@@ -3,8 +3,10 @@ import { z } from 'zod';
 import { config } from '../../config.js';
 import { logger } from '../../lib/logger.js';
 import { GoogleAuthError, GOOGLE_SCOPES } from '../../modules/google/google.service.js';
+import { customerConversationKey } from '../../modules/conversation/conversation-memory.service.js';
 import { getGoogleRequestUrl } from '../../modules/google/google-api-logger.js';
 import { googleFailure, getOAuthStateCookie, buildOAuthStateCookie } from './shared.js';
+import { holdModelFailureForHuman } from './model-failure.js';
 import type { AppRouteContext } from './types.js';
 
 export async function registerWhatsAppWebhookRoutes(api: FastifyInstance, context: AppRouteContext) {
@@ -20,7 +22,9 @@ export async function registerWhatsAppWebhookRoutes(api: FastifyInstance, contex
     calendarService,
     gmailService,
     whatsappService,
+    actionGateway,
     bookingConversationService,
+    conversationMemoryService,
     approvalService,
     toolRegistry,
     validationErrorResponse,
@@ -200,28 +204,70 @@ export async function registerWhatsAppWebhookRoutes(api: FastifyInstance, contex
       );
       if (incoming.text.trim()) {
         const ownerUserId = await requireAppOwnerUserId();
+        const conversationKey = customerConversationKey(incoming.from);
+        const conversation = await conversationMemoryService.prepareCustomerTurn(
+          ownerUserId,
+          conversationKey,
+        );
         const timestamp = incoming.timestamp && /^\d+$/.test(incoming.timestamp)
           ? Number(incoming.timestamp) * 1000
           : undefined;
         const receivedAt = timestamp === undefined ? undefined : new Date(timestamp);
-        const booking = await bookingConversationService.handleMessage({
-          ownerUserId,
-          senderPhone: incoming.from,
-          message: incoming.text,
-          messageId: incoming.id,
-          ...(receivedAt && Number.isFinite(receivedAt.getTime())
-            ? { receivedAt: receivedAt.toISOString() }
-            : {}),
-        });
-        if (booking.handled && booking.response) {
-          await whatsappService.sendTextMessage(incoming.from, booking.response);
-        } else if (booking.pending) {
-          await aiOrchestrator.process({
-            userId: ownerUserId,
-            phone: incoming.from,
+        try {
+          const booking = await bookingConversationService.handleMessage({
+            ownerUserId,
+            senderPhone: incoming.from,
             message: incoming.text,
-            flowId: incoming.id,
+            messageId: incoming.id,
+            ...(receivedAt && Number.isFinite(receivedAt.getTime())
+              ? { receivedAt: receivedAt.toISOString() }
+              : {}),
           });
+          if (booking.handled && booking.response) {
+            await actionGateway.sendBookingWhatsAppMessage({
+              to: incoming.from,
+              text: booking.response,
+              conversationKey,
+            }, () => whatsappService.sendTextMessage(incoming.from, booking.response!));
+            if (!booking.duplicate) {
+              await conversationMemoryService.saveCustomerTurn({
+                ownerUserId,
+                conversationKey,
+                customerMessage: incoming.text,
+                assistantReply: booking.response,
+              });
+            }
+          } else {
+            const result = await aiOrchestrator.process({
+              userId: ownerUserId,
+              phone: incoming.from,
+              message: incoming.text,
+              flowId: incoming.id,
+              conversationKey,
+              conversationHistory: conversation.history,
+              conversationSummary: conversation.summary,
+            });
+            if (typeof result.response === 'string') {
+              await conversationMemoryService.saveCustomerTurn({
+                ownerUserId,
+                conversationKey,
+                customerMessage: incoming.text,
+                assistantReply: result.response,
+              });
+            }
+          }
+        } catch (error) {
+          if (!await holdModelFailureForHuman({
+            error,
+            ownerUserId,
+            conversationKey,
+            customerMessage: incoming.text,
+            sender: incoming.from,
+            conversationMemoryService,
+            whatsappService,
+          })) {
+            throw error;
+          }
         }
       }
       return { status: 'received', incoming };
