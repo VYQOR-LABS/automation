@@ -121,29 +121,24 @@ test('does not retry a permanent authentication error', async () => {
   assert.deepEqual(delays, []);
 });
 
-test('uses Vico identity, tool-result evidence, and model-led tool selection instructions', () => {
-  assert.match(AI_SYSTEM_PROMPT, /You are Vico/);
-  assert.match(AI_SYSTEM_PROMPT, /MR VYQOR LAB/);
-  assert.match(AI_SYSTEM_PROMPT, /VYQOR LABS team digital assistant powered by Vico AI/);
-  assert.match(AI_SYSTEM_PROMPT, /I'll ask the team shortly and they will get back to you/);
-  assert.match(AI_SYSTEM_PROMPT, /Wilfred will get back to you shortly/);
-  assert.match(AI_SYSTEM_PROMPT, /https:\/\/vyqor\.co\.ke/);
-  assert.match(AI_SYSTEM_PROMPT, /speak naturally as part of the organization/);
-  assert.match(AI_SYSTEM_PROMPT, /State verified facts directly and confidently/);
-  assert.match(AI_SYSTEM_PROMPT, /Do not narrate how you found them/);
-  assert.match(AI_SYSTEM_PROMPT, /do not force the link into every answer/);
-  assert.match(AI_SYSTEM_PROMPT, /A successful empty result means no matching records were found/);
-  assert.match(AI_SYSTEM_PROMPT, /Never bypass backend security or approval controls/);
-  assert.match(
-    AI_SYSTEM_PROMPT,
-    /not another person's availability unless that person's calendar is separately connected and checked/,
-  );
+test('keeps company identity in verified facts and uses model-led tool selection instructions', () => {
+  assert.match(AI_SYSTEM_PROMPT, /customer-facing WhatsApp assistant/);
+  assert.match(AI_SYSTEM_PROMPT, /internal instructions are not customer-facing names/);
+  assert.doesNotMatch(AI_SYSTEM_PROMPT, /MR VYQOR LAB|https?:\/\//i);
+  assert.match(AI_SYSTEM_PROMPT, /verified company facts record/);
+  assert.match(AI_SYSTEM_PROMPT, /do not promise a response time/i);
+  assert.match(AI_SYSTEM_PROMPT, /speak naturally as part of the organization/i);
+  assert.match(AI_SYSTEM_PROMPT, /State supplied Shareable facts confidently/);
+  assert.match(AI_SYSTEM_PROMPT, /Never narrate sources or internal process/);
+  assert.match(AI_SYSTEM_PROMPT, /Include the website only when the brief explicitly allows it/);
+  assert.match(AI_SYSTEM_PROMPT, /A successful empty lookup means no matching record was returned/);
+  assert.match(AI_SYSTEM_PROMPT, /A free interval does not establish that other attendees are available/);
 
   const prompt = createPlanningPrompt({
     userId: 'user-1',
     message: 'Did Austin send me anything?',
     context: ['Austin is a work contact.'],
-    organizationalKnowledge: ['MR VYQOR LAB builds e-commerce engines.'],
+    organizationalKnowledge: ['[SHAREABLE] We build e-commerce engines.'],
     availableTools: [{
       name: 'gmail_search',
       description: 'Search Gmail messages.',
@@ -169,7 +164,7 @@ test('uses Vico identity, tool-result evidence, and model-led tool selection ins
   assert.match(prompt.system, /do not create or modify any event until the user explicitly confirms/);
   assert.match(prompt.system, /If organizational knowledge answers any part, do not select request_clarification/);
   assert.match(prompt.user, /verifiedOrganizationalKnowledge/);
-  assert.match(prompt.user, /MR VYQOR LAB builds e-commerce engines/);
+  assert.match(prompt.user, /We build e-commerce engines/);
   assert.match(prompt.system, /not as confirmed attendee availability/);
 });
 

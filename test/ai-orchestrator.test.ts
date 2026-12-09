@@ -4,7 +4,7 @@ import { logger } from '../src/lib/logger.js';
 import { AiOrchestrator } from '../src/modules/ai/orchestrator.js';
 import { createComposeReplySummary } from '../src/modules/ai/orchestrator/response.js';
 import { OllamaService } from '../src/modules/ai/ollama.service.js';
-import type { AiPlanningDecision, AiProvider } from '../src/modules/ai/provider.js';
+import type { AiPlanningDecision, AiProvider, AiProviderInput } from '../src/modules/ai/provider.js';
 import { ApprovalService } from '../src/modules/tools/approval.service.js';
 import { ToolRegistry } from '../src/modules/tools/tool-registry.js';
 import { MemoryService } from '../src/modules/memory/memory.service.js';
@@ -215,7 +215,7 @@ test('executes a low-risk tool before Ollama and sends its structured result wit
 
 test('runs a sanitized multi-intent customer request through model-written composition', async () => {
   const message = 'A hardware-shop owner paid a deposit last Friday through M-Pesa but has no receipt. The POS logs them out during a sale and they lost two customers today. They want to add a second shop, ask the cost and whether someone can set it up on site, say they are free Thursday morning or Friday but not Saturday, and ask for a callback on [REDACTED].';
-  const modelReply = 'I’m sorry the sign-outs interrupted sales; the team needs to confirm the deposit and investigate the issue. Adding another shop and an on-site visit need scoping before we can quote, and we can’t confirm a visit yet. I can’t place a call from here, but the team’s official contact details are at https://vyqor.co.ke.';
+  const modelReply = 'I’m sorry the sign-outs interrupted sales; the team needs to confirm the deposit and investigate the issue. Adding another shop and an on-site visit need scoping before we can quote, and we can’t confirm a visit yet. I can’t place a call from here, but I can keep helping you here.';
   const generatedRequests: Array<{ message: string; systemPrompt?: string }> = [];
   let planningCalls = 0;
   const provider: AiProvider = {
@@ -258,6 +258,7 @@ test('runs a sanitized multi-intent customer request through model-written compo
   assert.match(result.response, /confirm the deposit/i);
   assert.match(result.response, /need scoping/i);
   assert.match(result.response, /can’t place a call/i);
+  assert.doesNotMatch(result.response, /https?:\/\/|vyqor\.co\.ke/i);
   assert.match(result.response, /Powered by Vico AI/);
   assert.doesNotMatch(result.response, /\[REDACTED\]|Thursday|Friday/);
   const compositionInput = JSON.parse(generatedRequests[1]!.message) as {
@@ -285,6 +286,126 @@ test('runs a sanitized multi-intent customer request through model-written compo
     outcome.needsTeamConfirmation?.includes('payment')));
   assert.ok(compositionInput.situationBrief.outcomes.some((outcome) =>
     outcome.intent === 'pricing_question' && outcome.outcome === 'unknown'));
+});
+
+test('checks a claimed pharmacy demo slot and flags only unresolved urgent details', async () => {
+  const nextWeek = getSchedulingPeriodDateBounds('next_week', 'Africa/Nairobi', new Date());
+  const pharmacyDate = new Date(`${nextWeek.startDate}T12:00:00.000Z`);
+  while (pharmacyDate.getUTCDay() !== 4) pharmacyDate.setUTCDate(pharmacyDate.getUTCDate() + 1);
+  const date = pharmacyDate.toISOString().slice(0, 10);
+  const calendarCalls: unknown[] = [];
+  const urgentFlags: Array<{ executionId: string; conversationKey: string }> = [];
+  const teamGaps: string[] = [];
+  const toolRegistry = new ToolRegistry();
+  toolRegistry.register({
+    name: 'calendar_lookup',
+    description: 'Look up calendar events.',
+    risk: 'low',
+    execute: async (arguments_) => {
+      calendarCalls.push(arguments_);
+      return {
+        query: {
+          period: 'next_week',
+          startDate: nextWeek.startDate,
+          endDate: nextWeek.endDate,
+          timeZone: 'Africa/Nairobi',
+        },
+        events: [{
+          summary: 'Pharmacy demo hold',
+          start: `${date}T14:00:00+03:00`,
+          end: `${date}T14:30:00+03:00`,
+        }],
+      };
+    },
+  });
+
+  let composerInput: AiProviderInput | undefined;
+  const provider: AiProvider = {
+    async planRequest() {
+      return {
+        provider: 'test',
+        model: 'test-model',
+        raw: '{"action":"respond_directly"}',
+        decision: { action: 'respond_directly' },
+      };
+    },
+    async generateReply(input) {
+      if (!input.contextualAnalysis) composerInput = input;
+      return {
+        provider: 'test',
+        model: 'test-model',
+        content: input.contextualAnalysis
+          ? 'Your pharmacy demo is held for Thursday at 2 PM Nairobi time.'
+          : 'I can confirm your pharmacy demo is held for Thursday at 2 PM Nairobi time. I’m sorry your staff are waiting; I’ve flagged this as urgent for the team. I can’t confirm the setup promise or dispensing-module readiness here, and Wilfred or the team will confirm those details directly.',
+      };
+    },
+  };
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry,
+    approvalService: new ApprovalService(true),
+    aiProvider: provider,
+    companyFactsService: {
+      async getFacts() {
+        return {
+          companyName: 'VYQOR LABS',
+          website: ['https:', '', 'vyqor.co.ke'].join('/'),
+          businessHours: '',
+          timeZone: 'Africa/Nairobi',
+          contactRoutes: [],
+        };
+      },
+      async saveFacts() {},
+    },
+    businessKnowledgeService: {
+      async getContent() {
+        return '';
+      },
+      async recordGap(question: string) {
+        teamGaps.push(question);
+      },
+    },
+    urgentConversationService: {
+      async flag(input) {
+        urgentFlags.push(input);
+      },
+      async listOpen() {
+        return [];
+      },
+      async resolve() {
+        return true;
+      },
+    },
+  });
+
+  const result = await orchestrator.process({
+    userId: 'owner-1',
+    conversationKey: 'pharmacy-customer',
+    message: 'Wilfred promised a free setup. He held our pharmacy demo slot for next week Thursday at 2pm. How much does that setup cost, and is the dispensing module ready? Staff are waiting.',
+  });
+
+  assert.equal(calendarCalls.length, 1);
+  assert.equal(urgentFlags.length, 1);
+  assert.equal(teamGaps.length, 1);
+  assert.match(teamGaps[0]!, /promised a free setup/i);
+  assert.match(teamGaps[0]!, /dispensing module ready/i);
+  assert.doesNotMatch(teamGaps[0]!, /Thursday|2pm|slot|staff are waiting/i);
+  assert.match(result.response, /held for Thursday at 2 PM Nairobi time/i);
+  assert.match(result.response, /can’t confirm the setup promise or dispensing-module readiness/i);
+  assert.match(result.response, /Wilfred or the team will confirm those details directly/i);
+  assert.match(result.response, /staff are waiting/i);
+  assert.doesNotMatch(result.response, /vyqor\.co\.ke|https?:\/\//i);
+
+  const payload = JSON.parse(composerInput!.message) as {
+    situationBrief: {
+      confidentFacts: {
+        company: { websiteMayBeShared: boolean };
+        availability: { bookingStatus: string };
+      };
+    };
+  };
+  assert.equal(payload.situationBrief.confidentFacts.company.websiteMayBeShared, false);
+  assert.equal(payload.situationBrief.confidentFacts.availability.bookingStatus, 'booked');
 });
 
 test('uses a validated AI synthesis when all customer-composer attempts are empty', async () => {
@@ -782,6 +903,42 @@ test('repairs a synthesis response that fails validation before using the ground
   assert.equal(synthesisInputs.length, 2);
   assert.match(synthesisInputs[1]?.systemPrompt ?? '', /retrievalOutcomesSupported/);
   assert.match(result.response, /couldn't find any relevant emails/i);
+});
+
+test('uses a validated handoff when synthesis keeps confirming an outside-chat promise', async () => {
+  const orchestrator = new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry: new ToolRegistry(),
+    approvalService: new ApprovalService(true),
+    aiProvider: {
+      planRequest: async () => ({
+        provider: 'test',
+        model: 'test-model',
+        raw: '{"action":"respond_directly"}',
+        decision: { action: 'respond_directly' },
+      }),
+      async generateReply() {
+        return {
+          provider: 'test',
+          model: 'test-model',
+          content: "We'll check and confirm that the setup is free by 3 PM.",
+        };
+      },
+    },
+  });
+
+  const result = await orchestrator.process({
+    userId: 'user-1',
+    message: 'Wilfred promised a free setup. Can you confirm?',
+    conversationKey: 'outside-chat-promise-fallback',
+  });
+
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.responseSource, 'validated_customer_fallback');
+  assert.match(result.response, /cannot confirm that detail here/i);
+  assert.match(result.response, /Wilfred or the team will confirm it directly/i);
+  assert.doesNotMatch(result.response, /we'll check and confirm/i);
+  assert.doesNotMatch(result.response, /3 PM/);
 });
 
 test('uses the validated grounded fallback after bounded semantic retries are exhausted', async () => {

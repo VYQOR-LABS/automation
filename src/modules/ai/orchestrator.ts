@@ -5,6 +5,7 @@ import { IntelligenceService } from '../intelligence/intelligence.service.js';
 import { createUserReference } from '../observability/execution-trace.service.js';
 import { executePlannedTools } from './orchestrator/tool-execution.js';
 import { generateSynthesis } from './orchestrator/response.js';
+import { appendAiDisclosureFooter } from '../whatsapp/compose-reply.js';
 import { planRequest } from './orchestrator/planning.js';
 import type {
   OrchestratorDependencies,
@@ -14,13 +15,15 @@ import type {
 } from './orchestrator/types.js';
 import { elapsedMs } from './orchestrator/utils.js';
 import {
-  isExplicitCalendarRequest,
-  retrieveOrganizationalKnowledge,
-} from '../organization/organizational-knowledge.js';
+  extractBusinessKnowledgeGapQuestion,
+  retrieveBusinessKnowledge,
+} from '../organization/business-knowledge.js';
+import { isExplicitCalendarRequest } from '../organization/organizational-knowledge.js';
 import {
   detectCustomerIntents,
   hasNonSchedulingCustomerIntent,
 } from '../intelligence/intelligence.service.js';
+import { isUrgentCustomerMessage } from './customer-response-rules.js';
 
 export type { OrchestratorRequest } from './orchestrator/types.js';
 
@@ -160,16 +163,47 @@ export class AiOrchestrator {
       provider: this.deps.aiProvider.constructor.name,
     }, 'ai.request.started');
 
-    const organizationalKnowledge = retrieveOrganizationalKnowledge(request.message);
+    const businessKnowledge = retrieveBusinessKnowledge(
+      request.message,
+      await this.deps.businessKnowledgeService?.getContent() ?? '',
+      request.conversationHistory,
+    );
+    const companyFacts = await this.deps.companyFactsService?.getFacts() ?? {
+      companyName: '',
+      website: '',
+      businessHours: '',
+      timeZone: config.appTimeZone,
+      contactRoutes: [],
+    };
+    if (
+      isUrgentCustomerMessage(request.message) &&
+      request.conversationKey &&
+      request.executionId
+    ) {
+      await this.deps.urgentConversationService?.flag({
+        executionId: request.executionId,
+        conversationKey: request.conversationKey,
+      });
+      await this.deps.executionTrace?.record(request.executionId, {
+        stage: 'urgency_assessment',
+        status: 'completed',
+        output: { urgent: true },
+      });
+    }
+    if (businessKnowledge.knowledgeGapRequired) {
+      const gapQuestion = extractBusinessKnowledgeGapQuestion(request.message);
+      if (gapQuestion) await this.deps.businessKnowledgeService?.recordGap(gapQuestion);
+    }
     await this.deps.executionTrace?.record(executionId, {
       stage: 'organizational_knowledge_retrieval',
       status: 'completed',
       input: { messageLength: request.message.length },
       output: {
-        factCount: organizationalKnowledge.facts.length,
-        isOrganizationalEnquiry: organizationalKnowledge.isOrganizationalEnquiry,
-        isProjectEnquiry: organizationalKnowledge.isProjectEnquiry,
-        facts: organizationalKnowledge.facts,
+        factCount: businessKnowledge.facts.length,
+        isOrganizationalEnquiry: businessKnowledge.isOrganizationalEnquiry,
+        isProjectEnquiry: businessKnowledge.isProjectEnquiry,
+        knowledgeGapRequired: businessKnowledge.knowledgeGapRequired,
+        facts: businessKnowledge.facts,
       },
     });
 
@@ -212,8 +246,9 @@ export class AiOrchestrator {
         this.intelligence.understand(request.message).intent === 'memory_search',
       toolList,
       context,
-      organizationalKnowledge: organizationalKnowledge.facts,
-      isProjectEnquiry: organizationalKnowledge.isProjectEnquiry,
+      organizationalKnowledge: businessKnowledge.facts,
+      isProjectEnquiry: businessKnowledge.isProjectEnquiry,
+      companyFacts,
     };
     const planning = await planRequest({
       aiProvider: this.deps.aiProvider,
@@ -225,7 +260,7 @@ export class AiOrchestrator {
       toolList,
       resolveOwnerName: this.deps.resolveOwnerName,
       context,
-      organizationalKnowledge: organizationalKnowledge.facts,
+      organizationalKnowledge: businessKnowledge.facts,
       flowStartedAt,
       timings,
       executionId,
@@ -235,16 +270,55 @@ export class AiOrchestrator {
     let responseSource: typeof planning.source = planning.source;
     let fallbackReason = planning.fallbackReason;
 
-    const plannedToolNames = planningDecision.tools?.map(({ name }) => name) ??
+    let plannedToolNames = planningDecision.tools?.map(({ name }) => name) ??
       (planningDecision.tool ? [planningDecision.tool] : []);
+    const claimedSpecificSlot =
+      /\b(?:held|booked|reserved|confirmed)\b.{0,80}\b(?:slot|time|meeting|appointment)\b/i.test(request.message) &&
+      /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|\d{4}-\d{2}-\d{2})\b/i.test(request.message) &&
+      /\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b(?:[01]\d|2[0-3]):[0-5]\d\b|\bnoon\b|\bmidnight\b/i.test(request.message);
+    if (claimedSpecificSlot && !plannedToolNames.includes('calendar_lookup')) {
+      planningDecision = {
+        action: 'execute_tool',
+        tool: 'calendar_lookup',
+        parameters: {},
+        tools: [{ name: 'calendar_lookup', arguments: {}, priority: 1 }],
+        confidence: planningDecision.confidence,
+        reason: 'A specifically claimed meeting slot must be checked against the real calendar.',
+      };
+      plannedToolNames = ['calendar_lookup'];
+      responseSource = 'policy';
+      fallbackReason = 'claimed_meeting_slot_requires_calendar_lookup';
+      await this.deps.executionTrace?.record(executionId, {
+        stage: 'claimed_slot_calendar_policy',
+        status: 'completed',
+        output: { action: planningDecision.action, tool: 'calendar_lookup' },
+      });
+    } else if (claimedSpecificSlot && plannedToolNames.includes('calendar_scheduling_lookup') &&
+      !plannedToolNames.includes('calendar_lookup')) {
+      const tools = (planningDecision.tools ?? [])
+        .filter(({ name }) => name !== 'calendar_scheduling_lookup');
+      tools.push({ name: 'calendar_lookup', arguments: {}, priority: 1 });
+      planningDecision = {
+        action: tools.length > 1 ? 'execute_multiple_tools' : 'execute_tool',
+        tools,
+        ...(tools.length === 1 ? { tool: 'calendar_lookup', parameters: {} } : {}),
+        confidence: planningDecision.confidence,
+        reason: 'A specifically claimed meeting slot must be checked against the real calendar.',
+      };
+      plannedToolNames = tools.map(({ name }) => name);
+      responseSource = 'policy';
+      fallbackReason = 'claimed_meeting_slot_requires_calendar_lookup';
+    }
     const selectedUnrequestedCalendarLookup = plannedToolNames.some((name) =>
       ['calendar_lookup', 'calendar_scheduling_lookup'].includes(name));
-    const organizationalEnquiryNeedsAnAnswer = organizationalKnowledge.isOrganizationalEnquiry &&
+    const explicitlyOrganizationalMultiPartRequest = /\b(?:POS|point of sale|project|development process|cost|pricing|timeline|support|maintenance|phased|phases)\b/i.test(request.message);
+    const organizationalEnquiryNeedsAnAnswer = businessKnowledge.isOrganizationalEnquiry &&
       !this.intelligence.understand(request.message).projectStatusRequest &&
-      !isExplicitCalendarRequest(request.message);
+      (!isExplicitCalendarRequest(request.message) || explicitlyOrganizationalMultiPartRequest);
     if (
       organizationalEnquiryNeedsAnAnswer &&
-      (planningDecision.action === 'request_clarification' || selectedUnrequestedCalendarLookup)
+      (planningDecision.action === 'request_clarification' ||
+        selectedUnrequestedCalendarLookup && !claimedSpecificSlot)
     ) {
       const previousAction = planningDecision.action;
       planningDecision = {
@@ -306,7 +380,23 @@ export class AiOrchestrator {
         fallbackUsed: false,
         ...(fallbackReason ? { plannerFallbackReason: fallbackReason } : {}),
       }, 'ai.planning.clarification_requested');
-      return generateSynthesis(this.deps, state);
+      const clarification = planningDecision.clarification?.trim();
+      if (!clarification) {
+        throw new Error('Planner clarification was empty.');
+      }
+      timings.planningMs = 0;
+      timings.totalMs = 0;
+      return {
+        intent: 'clarification',
+        response: appendAiDisclosureFooter(clarification),
+        provider: planning.provider,
+        model: planning.model,
+        responseSource: 'model_planner_clarification',
+        fallbackUsed: false,
+        workflowStatus: 'completed',
+        toolResults: [],
+        timings,
+      };
     }
 
     if (planningDecision.action === 'respond_directly') {

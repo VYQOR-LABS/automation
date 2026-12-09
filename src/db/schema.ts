@@ -139,6 +139,53 @@ export const whatsappProcessedMessages = pgTable('whatsapp_processed_messages', 
     .on(table.ownerUserId, table.senderPhone, table.externalMessageId),
 ]);
 
+export const businessKnowledgeBases = pgTable('business_knowledge_bases', {
+  id: varchar('id', { length: 32 }).primaryKey(),
+  content: text('content').notNull().default(''),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const businessKnowledgeGaps = pgTable('business_knowledge_gaps', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  question: text('question').notNull(),
+  normalizedQuestion: varchar('normalized_question', { length: 512 }).notNull().unique(),
+  occurrences: integer('occurrences').notNull().default(1),
+  firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).notNull().defaultNow(),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+}, (table) => [
+  index('business_knowledge_gaps_open_frequency_idx')
+    .on(table.resolvedAt, table.occurrences, table.lastSeenAt),
+]);
+
+export const verifiedCompanyFacts = pgTable('verified_company_facts', {
+  id: varchar('id', { length: 32 }).primaryKey(),
+  facts: jsonb('facts').$type<{
+    companyName: string;
+    website: string;
+    businessHours: string;
+    timeZone: string;
+    contactRoutes: Array<{
+      type: 'phone' | 'email' | 'whatsapp' | 'payment';
+      label: string;
+      value: string;
+    }>;
+  }>().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const urgentConversations = pgTable('urgent_conversations', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  executionId: uuid('execution_id').notNull().unique()
+    .references(() => executionTraces.id, { onDelete: 'cascade' }),
+  conversationKey: varchar('conversation_key', { length: 255 }).notNull(),
+  status: varchar('status', { length: 16 }).notNull().default('open'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+}, (table) => [
+  index('urgent_conversations_status_created_idx').on(table.status, table.createdAt),
+]);
+
 export const simulatedActions = pgTable('simulated_actions', {
   id: uuid('id').primaryKey(),
   actionType: varchar('action_type', { length: 64 }).notNull(),

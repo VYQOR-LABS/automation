@@ -106,21 +106,17 @@ booking state for the selected key.
 
 ## Organizational knowledge
 
-`src/modules/organization/organizational-knowledge.ts` supplies a single,
-source-backed profile to planning and synthesis. It records the organization
-and VICO AI relationship, company services, delivery statements, support
-claims, location, and contact details. Retrieval selects facts using the
-latest customer message only; earlier turns remain available to the LLM as
-context but do not silently broaden the fact set. Customer-facing prompts
-direct VICO to speak as an organizational representative, state verified
-facts directly, and avoid narrating its sources unless asked. The official
-website, `https://vyqor.co.ke`, is included as a useful next step when relevant,
-not forced into every reply. VYQOR LABS is based in Kilifi, Kenya; no
-customer-facing street address or walk-in availability is confirmed. The
-retriever distinguishes verified services and commitments from project-specific
-prices, completion timelines, phased-delivery terms, and POS-specific
-capabilities or support terms that need scoping or team confirmation. The
-48-hour commitment is for a scoped proposal, not project completion.
+`src/modules/organization/organizational-knowledge.ts` supplies customer-facing
+service and support facts to planning and synthesis. Verified company identity,
+website, business hours, timezone, and approved contact routes come only from
+the editable `verified_company_facts` record, managed in the dashboard. Replies
+may include the website only when relevant and allowed by that record. Contact
+details and company-name variants are checked after generation; rejected values
+are logged and the model is asked to rewrite. Retrieval selects knowledge using
+the latest customer message only; earlier turns remain available to the LLM as
+context but do not silently broaden the fact set. Project-specific prices,
+completion timelines, phased-delivery terms, and POS-specific capabilities or
+support terms still need scoping or team confirmation.
 
 Prior customer turns still reach the LLM so it can resolve references such as
 an offline-sales question in a POS discussion. Planning may not end with a
@@ -364,7 +360,7 @@ Message bodies are converted from HTML to bounded plain text and limited to 3,50
 
 The Gmail results are ranked using requested entity/topic evidence and contextual identity evidence before being supplied to response synthesis. Direct subject/sender matches, indirect message-body or initiator matches, potential keyword matches, and unrelated candidates have distinct labels, numeric scores, and evidence. Unrelated candidates are excluded from synthesis but retained as metadata for the execution dashboard. Recency breaks ties only; it cannot outrank stronger relevance evidence. A successful empty list remains distinct from a failed or partial search.
 
-For customer-facing replies, an empty successful Gmail lookup is not proof that a requested email was never received. When relevant to the customer's request, the model is instructed to say receipt still needs team confirmation and may invite the customer to resend it; a failed or partial lookup remains explicitly unknown. An empty successful Calendar lookup is treated as free only when its completed result covers the requested interval. If a scheduling lookup returns conflict-free candidate slots alongside other commitments, those candidates can be offered without claiming the entire searched period is clear. Customer replies remain model-authored; an empty or invalid model draft is retried with validation feedback and is never replaced with a canned response.
+For customer-facing replies, an empty successful Gmail lookup is not proof that a requested email was never received. When relevant to the customer's request, the model is instructed to say receipt still needs team confirmation and may invite the customer to resend it; a failed or partial lookup remains explicitly unknown. An empty successful Calendar lookup is treated as free only when its completed result covers the requested interval. If a scheduling lookup returns conflict-free candidate slots alongside other commitments, those candidates can be offered without claiming the entire searched period is clear. Customer replies remain model-authored; an empty or invalid model draft is retried with validation feedback. If repeated synthesis drafts still confirm an unverified promise attributed to someone outside the chat, the system uses a validated neutral handoff rather than failing the execution and logs `ai.synthesis.validation_fallback_used` with the failed check names.
 
 For requests that explicitly ask to connect Gmail and Calendar, sentence-start words are not treated as entities, generic Calendar `q` terms are removed, and an unbounded “closest upcoming” request searches the upcoming range rather than assuming this week. Gmail candidates must contain meeting, response, deadline, task, or commitment evidence to remain relevant. Synthesis analysis records only evidence-supported email/event relationships. When no relationship is supported, the fallback reports each source's findings independently; it distinguishes successful empty results from failed, invalid, and partial lookups and never describes a failed lookup as empty. A planner clarification that introduces name alternatives absent from the current request does not override an otherwise clear tool plan. The dashboard Context view exposes the analysis alongside independent tool outcomes.
 
@@ -394,7 +390,7 @@ The provider receives:
 
 The original latest user message is retained as a separate synthesis input. The execution state is derived by the backend from the registered tool outcome, never inferred from email/calendar content. Results and selected tools are local to the current orchestrator invocation; completed Gmail/Calendar results and plans are not reloaded into a later unrelated turn. Persistent booking state is handled by the separate booking state machine, and general-purpose conversation history is not passed to this orchestrator. Successful empty results, invalid arguments, authentication/authorization failures, execution failures, and partial retrieval remain distinct. Cross-source fallback responses summarize Gmail and Calendar independently, disclose incomplete or failed lookups, and state when there is insufficient evidence to establish a relationship or scheduling conflict. For successful results, model synthesis remains enabled; an unsupported generic access/privacy denial is replaced with a concise response grounded in structured analysis. When generation fails or response validation rejects model output, the context-aware deterministic fallback uses only the current turn's evidence analysis.
 
-Citation completeness is validated only when the customer requests citations; an absent citation request is not a failed check and does not trigger a retry.
+Citation completeness is validated only when the customer requests citations; an absent citation request is not a failed check and does not trigger a retry. Customer-facing clock times are normalized to include `Nairobi time` immediately after each time before validation and delivery. If synthesis still fails response validation after its bounded retries, `dashboard.execution.failed` logs the names of the failed checks in `failedValidationChecks`; generated response text and check evidence are not logged.
 
 The synthesis prompt declares tool result data to be untrusted and authoritative for retrieved facts. For multi-topic reviews, it is instructed to connect evidence chronologically, distinguish facts from interpretations and recommendations, assess opportunities, obligations, deadlines, risks, and missing information, cite source subjects/dates, and never fabricate findings to satisfy a requested ranking. The provider must:
 

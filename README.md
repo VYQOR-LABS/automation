@@ -29,6 +29,18 @@ docker compose ps
 docker compose logs -f app
 ```
 
+For an existing deployment that reports a missing database table after an
+application update, run the migration service and then recreate the app:
+
+```sh
+docker compose run --build --rm migrate
+docker compose up --build -d app
+```
+
+The migration command must complete successfully before the updated app can
+read or write business knowledge. Check migration output with
+`docker compose logs migrate`; do not create the tables manually.
+
 Open [http://localhost:3000/dashboard](http://localhost:3000/dashboard). The
 dashboard uses `VICO_DASHBOARD_TOKEN` from `.env`. Stop the stack with
 `docker compose down`; persistent data remains in Docker volumes. To remove
@@ -159,11 +171,29 @@ the existing Fastify server. Open `http://localhost:3000/dashboard`.
 
 The dashboard offers an API playground, searchable/paginated execution history,
 SSE updates backed by persisted events, an AI inspector, integration
-configuration indicators, and recent execution logs. The new
+configuration indicators, recent execution logs, and a Knowledge page for the
+editable business knowledge base and unanswered-question list. The new
 `/api/dashboard/run`, `/api/dashboard/config`, and `/api/dashboard/executions`
 endpoints are protected by the dashboard bearer token. SSE uses database
 polling, so updates and reconnect replay work across app processes; a dropped
 browser connection does not cancel execution.
+
+The Knowledge page stores plain-text sections with one explicitly classified
+fact per line, for example:
+
+```text
+## Products
+[SHAREABLE] The POS supports inventory sync and receipts.
+[NEEDS TEAM] Confirm whether the POS supports offline sales.
+[INTERNAL] Private payment details.
+```
+
+Only relevant Shareable facts are supplied to the model. Internal fact text is
+never sent to it; Needs Team facts are only used to direct a confirmation
+response. Unanswered questions are aggregated in the knowledge-gap list, with
+email addresses, phone numbers, and long number strings redacted. Adding a fact
+from a gap appends it to the knowledge base and resolves that gap. The
+`0011_business_knowledge` migration must be applied before using this page.
 
 The API playground includes a conversation key, defaulting to `test-001`.
 Requests with the same key reuse persisted conversation history and booking

@@ -46,6 +46,35 @@ type HeldCustomerMessage = {
   retryCount: number;
 };
 
+type BusinessKnowledgeGap = {
+  id: string;
+  question: string;
+  occurrences: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+};
+
+type CompanyContactRoute = {
+  type: 'phone' | 'email' | 'whatsapp' | 'payment';
+  label: string;
+  value: string;
+};
+
+type VerifiedCompanyFacts = {
+  companyName: string;
+  website: string;
+  businessHours: string;
+  timeZone: string;
+  contactRoutes: CompanyContactRoute[];
+};
+
+type UrgentConversation = {
+  id: string;
+  executionId: string;
+  conversationKey: string;
+  createdAt: string;
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -65,6 +94,7 @@ let currentExecution: Execution | undefined;
 let dashboardConfig: DashboardConfig | undefined;
 let activeView = 'playground';
 let heldMessagePoll: ReturnType<typeof setInterval> | undefined;
+let urgentConversationPoll: ReturnType<typeof setInterval> | undefined;
 
 function json(value: unknown) {
   return JSON.stringify(value, null, 2);
@@ -120,6 +150,71 @@ function showConnected(config: DashboardConfig) {
   void refreshHeldMessages();
   if (heldMessagePoll) clearInterval(heldMessagePoll);
   heldMessagePoll = setInterval(() => void refreshHeldMessages(), 60_000);
+  void refreshUrgentConversations();
+  if (urgentConversationPoll) clearInterval(urgentConversationPoll);
+  urgentConversationPoll = setInterval(() => void refreshUrgentConversations(), 30_000);
+}
+
+async function refreshUrgentConversations() {
+  const alert = document.getElementById('urgent-alert');
+  const container = document.getElementById('urgent-conversations');
+  const count = document.getElementById('urgent-count');
+  if (!alert || !container || !count || !token) return;
+  try {
+    const result = await api<{ conversations: UrgentConversation[] }>(
+      '/api/dashboard/urgent-conversations',
+    );
+    container.replaceChildren();
+    count.textContent = `${result.conversations.length} open`;
+    alert.classList.toggle('hidden', result.conversations.length === 0);
+    result.conversations.forEach((conversation) => {
+      const item = element('div', undefined, 'held-message');
+      const title = element(
+        'strong',
+        `URGENT · ${conversation.conversationKey} · ${new Date(conversation.createdAt).toLocaleString()}`,
+      );
+      const open = element('button', 'Open execution', 'button fixed');
+      open.type = 'button';
+      open.addEventListener('click', async () => {
+        try {
+          currentExecution = await api<Execution>(
+            `/api/dashboard/executions/${encodeURIComponent(conversation.executionId)}`,
+          );
+          activeView = 'inspector';
+          document.querySelectorAll('nav [data-view]').forEach((entry) => entry.classList.remove('active'));
+          document.querySelector('nav [data-view="inspector"]')?.classList.add('active');
+          renderInspector(currentExecution);
+        } catch (error) {
+          title.textContent = error instanceof Error ? error.message : 'Could not load urgent execution.';
+        }
+      });
+      const resolve = element('button', 'Resolve', 'button fixed');
+      resolve.type = 'button';
+      resolve.addEventListener('click', async () => {
+        resolve.disabled = true;
+        try {
+          await api(
+            `/api/dashboard/urgent-conversations/${encodeURIComponent(conversation.id)}/resolve`,
+            { method: 'POST' },
+          );
+          await refreshUrgentConversations();
+        } catch (error) {
+          title.textContent = error instanceof Error ? error.message : 'Could not resolve urgent flag.';
+          resolve.disabled = false;
+        }
+      });
+      item.append(title, open, resolve);
+      container.append(item);
+    });
+  } catch (error) {
+    alert.classList.remove('hidden');
+    count.textContent = 'Alert unavailable';
+    container.replaceChildren(element(
+      'p',
+      error instanceof Error ? error.message : 'Could not load urgent conversations.',
+      'status error',
+    ));
+  }
 }
 
 async function refreshHeldMessages() {
@@ -209,7 +304,254 @@ async function renderView(view: string) {
   if (view === 'executions') await renderExecutions();
   if (view === 'inspector') renderInspector(currentExecution);
   if (view === 'integrations') renderIntegrations();
+  if (view === 'knowledge') await renderKnowledge();
   if (view === 'logs') await renderLogs();
+}
+
+async function renderKnowledge() {
+  const companyPanel = element('section', undefined, 'panel stack');
+  companyPanel.append(element('h2', 'Verified company facts'));
+  companyPanel.append(element(
+    'p',
+    'These are the only approved company identity and contact details that may appear in customer replies. Leave unknown hours and contact routes blank.',
+  ));
+  const factsFields = new Map<string, HTMLInputElement | HTMLTextAreaElement>();
+  const addFactField = (
+    labelText: string,
+    key: keyof Omit<VerifiedCompanyFacts, 'contactRoutes'>,
+    multiline = false,
+  ) => {
+    const label = element('label', labelText);
+    const field = multiline ? element('textarea') : element('input');
+    field.setAttribute('aria-label', labelText);
+    factsFields.set(key, field);
+    label.append(field);
+    companyPanel.append(label);
+  };
+  addFactField('Customer-facing company name', 'companyName');
+  addFactField('Website', 'website');
+  addFactField('Business hours', 'businessHours');
+  addFactField('Timezone', 'timeZone');
+  const routesLabel = element('label', 'Approved contact routes (one per line: type | label | value)');
+  const routesEditor = element('textarea');
+  routesEditor.setAttribute('aria-label', 'Approved contact routes');
+  routesLabel.append(routesEditor);
+  companyPanel.append(routesLabel);
+  const factsSaveRow = element('div', undefined, 'row');
+  const factsSave = element('button', 'Save company facts', 'button primary fixed');
+  factsSave.type = 'button';
+  const factsStatus = element('div', 'Loading verified company facts…', 'status');
+  factsSaveRow.append(factsSave, factsStatus);
+  companyPanel.append(factsSaveRow);
+  workspace.append(companyPanel);
+
+  try {
+    const { facts } = await api<{ facts: VerifiedCompanyFacts }>('/api/dashboard/company-facts');
+    for (const key of ['companyName', 'website', 'businessHours', 'timeZone'] as const) {
+      factsFields.get(key)!.value = facts[key];
+    }
+    routesEditor.value = facts.contactRoutes
+      .map(({ type, label, value }) => `${type} | ${label} | ${value}`)
+      .join('\n');
+    factsStatus.textContent = 'Verified company facts loaded.';
+  } catch (error) {
+    factsStatus.textContent = error instanceof Error ? error.message : 'Could not load company facts.';
+    factsStatus.classList.add('error');
+  }
+
+  factsSave.addEventListener('click', async () => {
+    factsSave.disabled = true;
+    factsStatus.classList.remove('error');
+    factsStatus.textContent = 'Saving…';
+    try {
+      const contactRoutes = routesEditor.value.split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [type, label, ...valueParts] = line.split('|').map((part) => part.trim());
+          if (!type || !label || valueParts.length === 0) {
+            throw new Error('Each contact route must use: type | label | value.');
+          }
+          return { type, label, value: valueParts.join('|').trim() };
+        });
+      const facts = {
+        companyName: factsFields.get('companyName')!.value,
+        website: factsFields.get('website')!.value,
+        businessHours: factsFields.get('businessHours')!.value,
+        timeZone: factsFields.get('timeZone')!.value,
+        contactRoutes,
+      };
+      await api('/api/dashboard/company-facts', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(facts),
+      });
+      factsStatus.textContent = 'Verified company facts saved.';
+    } catch (error) {
+      factsStatus.textContent = error instanceof Error ? error.message : 'Could not save company facts.';
+      factsStatus.classList.add('error');
+    } finally {
+      factsSave.disabled = false;
+    }
+  });
+
+  const columns = element('div', undefined, 'grid');
+  const knowledgePanel = element('section', undefined, 'panel stack');
+  const gapsPanel = element('section', undefined, 'panel stack');
+  knowledgePanel.append(element('h2', 'Verified business knowledge'));
+  knowledgePanel.append(element(
+    'p',
+    'Only facts marked SHAREABLE may be stated to customers. INTERNAL facts are never disclosed; NEEDS TEAM facts require confirmation. Keep payment details and client names INTERNAL or NEEDS TEAM unless you explicitly approve them for sharing.',
+  ));
+  const editorLabel = element('label', 'Knowledge base (plain text)');
+  const editor = element('textarea');
+  editor.className = 'knowledge-editor';
+  editor.setAttribute('aria-label', 'Verified business knowledge base');
+  let lastSavedContent = '';
+  editor.placeholder = [
+    '## Who we are and what we do',
+    '[SHAREABLE] ...',
+    '',
+    '## Products',
+    '[SHAREABLE] ...',
+    '[NEEDS TEAM] ...',
+    '[INTERNAL] ...',
+  ].join('\n');
+  editorLabel.append(editor);
+  const saveRow = element('div', undefined, 'row');
+  const save = element('button', 'Save knowledge base', 'button primary fixed');
+  save.type = 'button';
+  const saveStatus = element('div', 'Loading knowledge base…', 'status');
+  saveRow.append(save, saveStatus);
+  knowledgePanel.append(editorLabel, saveRow);
+  gapsPanel.append(element('h2', 'Knowledge gaps'));
+  gapsPanel.append(element(
+    'p',
+    'Questions without an approved answer appear here, most frequent first. Add an approved fact to resolve a gap.',
+  ));
+  const gapsStatus = element('div', 'Loading knowledge gaps…', 'status');
+  const gapsList = element('div', undefined, 'integration-list');
+  gapsPanel.append(gapsStatus, gapsList);
+  columns.append(knowledgePanel, gapsPanel);
+  workspace.append(columns);
+
+  let openGaps: BusinessKnowledgeGap[] = [];
+  try {
+    const [knowledge, gaps] = await Promise.all([
+      api<{ content: string }>('/api/dashboard/knowledge-base'),
+      api<{ gaps: BusinessKnowledgeGap[] }>('/api/dashboard/knowledge-gaps'),
+    ]);
+    editor.value = knowledge.content;
+    lastSavedContent = knowledge.content;
+    openGaps = gaps.gaps;
+    saveStatus.textContent = `${knowledge.content.length} characters loaded`;
+    gapsStatus.textContent = openGaps.length
+      ? `${openGaps.length} unanswered question${openGaps.length === 1 ? '' : 's'}`
+      : 'No open knowledge gaps.';
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Could not load business knowledge.';
+    saveStatus.textContent = message;
+    saveStatus.classList.add('error');
+    gapsStatus.textContent = message;
+    gapsStatus.classList.add('error');
+  }
+
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    saveStatus.classList.remove('error');
+    saveStatus.textContent = 'Saving…';
+    try {
+      await api('/api/dashboard/knowledge-base', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: editor.value }),
+      });
+      lastSavedContent = editor.value;
+      saveStatus.textContent = 'Knowledge base saved.';
+    } catch (error) {
+      saveStatus.textContent = error instanceof Error ? error.message : 'Could not save knowledge base.';
+      saveStatus.classList.add('error');
+    } finally {
+      save.disabled = false;
+    }
+  });
+
+  for (const gap of openGaps) {
+    const details = element('details', undefined, 'integration');
+    details.style.display = 'block';
+    const summary = element(
+      'summary',
+      `${gap.question} · ${gap.occurrences} occurrence${gap.occurrences === 1 ? '' : 's'}`,
+    );
+    const form = element('div', undefined, 'stack');
+    form.style.marginTop = '12px';
+    const sectionLabel = element('label', 'Section');
+    const section = element('input');
+    section.value = 'Frequently asked questions';
+    sectionLabel.append(section);
+    const statusLabel = element('label', 'Fact status');
+    const status = element('select');
+    for (const [value, label] of [
+      ['shareable', 'Shareable'],
+      ['internal', 'Internal'],
+      ['needs_team', 'Needs team'],
+    ]) {
+      const option = element('option', label);
+      option.value = value;
+      status.append(option);
+    }
+    status.value = 'shareable';
+    statusLabel.append(status);
+    const answerLabel = element('label', 'Approved answer / fact');
+    const answer = element('textarea');
+    answer.className = 'message-editor';
+    answerLabel.append(answer);
+    const controls = element('div', undefined, 'row');
+    const add = element('button', 'Save fact and resolve', 'button primary fixed');
+    add.type = 'button';
+    const result = element('div', '', 'status');
+    controls.append(add, result);
+    form.append(sectionLabel, statusLabel, answerLabel, controls);
+    add.addEventListener('click', async () => {
+      add.disabled = true;
+      result.classList.remove('error');
+      result.textContent = 'Saving…';
+      try {
+        const editorTextAtSubmit = editor.value;
+        const addedFact = {
+          section: section.value,
+          status: status.value,
+          content: answer.value,
+        };
+        const saved = await api<{ content: string }>(
+          `/api/dashboard/knowledge-gaps/${encodeURIComponent(gap.id)}/fact`,
+          {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(addedFact),
+          },
+        );
+        if (editor.value === editorTextAtSubmit && editorTextAtSubmit === lastSavedContent) {
+          editor.value = saved.content;
+        } else {
+          const factLine = `## ${addedFact.section}\n[${addedFact.status.replace('_', ' ').toUpperCase()}] ${addedFact.content}`;
+          editor.value = `${editor.value.trimEnd()}${editor.value.trim() ? '\n\n' : ''}${factLine}`;
+        }
+        lastSavedContent = saved.content;
+        saveStatus.textContent = editor.value === saved.content
+          ? 'Knowledge base updated with the new fact.'
+          : 'Fact saved; your unsaved edits were preserved. Review and save the editor to apply them.';
+        result.textContent = 'Fact saved; gap resolved.';
+        details.remove();
+      } catch (error) {
+        result.textContent = error instanceof Error ? error.message : 'Could not save fact.';
+        result.classList.add('error');
+        add.disabled = false;
+      }
+    });
+    details.append(summary, form);
+    gapsList.append(details);
+  }
 }
 
 function renderPlayground() {

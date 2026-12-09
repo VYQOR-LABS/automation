@@ -20,12 +20,24 @@ import { BookingConversationService } from './modules/whatsapp/booking-conversat
 import { PostgresBookingConversationRepository } from './modules/whatsapp/booking-conversation.repository.js';
 import { getOrCreateWhatsAppOwnerUserId } from './modules/whatsapp/whatsapp-owner.service.js';
 import {
+  BusinessKnowledgeService,
+  type BusinessKnowledgeServiceContract,
+} from './modules/organization/business-knowledge.service.js';
+import {
+  CompanyFactsService,
+  type CompanyFactsServiceContract,
+} from './modules/organization/company-facts.service.js';
+import {
   composeReply,
   type ComposeReplySummary,
 } from './modules/whatsapp/compose-reply.js';
 import { registerAppTools } from './app/register-tools.js';
 import { createHttpServer } from './app/server.js';
 import { ExecutionTraceService } from './modules/observability/execution-trace.service.js';
+import {
+  UrgentConversationService,
+  type UrgentConversationServiceContract,
+} from './modules/observability/urgent-conversation.service.js';
 import { ConversationMemoryService } from './modules/conversation/conversation-memory.service.js';
 import { ActionGateway } from './modules/actions/action-gateway.js';
 import { PostgresSimulatedActionStore } from './modules/actions/simulated-action.repository.js';
@@ -86,6 +98,9 @@ export async function buildApp(
     ownerNameResolver?: (userId: string) => Promise<string>;
     userTimeZoneResolver?: (userId: string) => Promise<string | undefined>;
     executionTrace?: ExecutionTraceService;
+    businessKnowledgeService?: BusinessKnowledgeServiceContract;
+    companyFactsService?: CompanyFactsServiceContract;
+    urgentConversationService?: UrgentConversationServiceContract;
     actionGateway?: ActionGateway;
     bookingConversationService?: Pick<BookingConversationService, 'handleMessage'>;
     conversationMemoryService?: Pick<
@@ -130,6 +145,7 @@ export async function buildApp(
   };
   const memoryService = new MemoryService();
   const aiProvider = dependencies.aiProvider ?? createAiProvider();
+  const companyFactsService = dependencies.companyFactsService ?? new CompanyFactsService();
   const resolveOwnerName = dependencies.ownerNameResolver ?? (async (userId: string) => {
     const [owner] = await db.select({
       displayName: users.displayName,
@@ -154,6 +170,7 @@ export async function buildApp(
       provider: aiProvider,
       userId,
       ownerName: await resolveOwnerName(userId),
+      companyFacts: await companyFactsService.getFacts(),
       ...input,
     });
   };
@@ -212,6 +229,10 @@ export async function buildApp(
       }),
     });
   const executionTrace = dependencies.executionTrace ?? new ExecutionTraceService();
+  const businessKnowledgeService = dependencies.businessKnowledgeService ??
+    new BusinessKnowledgeService();
+  const urgentConversationService = dependencies.urgentConversationService ??
+    new UrgentConversationService(whatsappService);
   const aiOrchestrator = new AiOrchestrator({
     memoryService,
     toolRegistry,
@@ -227,6 +248,9 @@ export async function buildApp(
     resolveOwnerName,
     whatsappService: orchestratorWhatsAppService,
     executionTrace,
+    businessKnowledgeService,
+    companyFactsService,
+    urgentConversationService,
   });
 
   const validationErrorResponse = {
@@ -293,6 +317,9 @@ export async function buildApp(
     toolRegistry,
     validationErrorResponse,
     executionTrace,
+    businessKnowledgeService,
+    companyFactsService,
+    urgentConversationService,
     conversationMemoryService,
   };
   const registerApiRoutes = async (api: FastifyInstance) => {

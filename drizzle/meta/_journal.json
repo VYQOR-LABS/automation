@@ -78,6 +78,20 @@
       "when": 1796748730000,
       "tag": "0010_held_customer_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796810795250,
+      "tag": "0011_business_knowledge",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796810795251,
+      "tag": "0012_verified_company_facts",
+      "breakpoints": true
     }
   ]
 }

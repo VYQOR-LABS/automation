@@ -33,9 +33,19 @@ import {
 } from '../../whatsapp/compose-reply.js';
 import {
   createCustomerSituationBrief,
+  createOutsideChatPromiseSafeReply,
+  ensureNairobiTimeZone,
   validateCustomerReply,
 } from '../customer-response-rules.js';
 import type { ConversationBookingState } from '../../conversation/types.js';
+import {
+  isUrgentCustomerMessage,
+} from '../customer-response-rules.js';
+import {
+  containsCompanyWebsite,
+  findUnapprovedCustomerDetails,
+  shouldIncludeCompanyWebsite,
+} from '../../organization/company-facts.js';
 
 type ResponseDependencies = {
   aiProvider: AiProvider;
@@ -120,6 +130,21 @@ function formatReplyTime(date: string, time: string, timeZone: string) {
   return `${dateLabel} at ${timeLabel.replace(':00', '')} Nairobi time`;
 }
 
+function getExplicitRequestedTime(message: string) {
+  if (/\b(?:noon|midday)\b/i.test(message)) return '12:00';
+  if (/\bmidnight\b/i.test(message)) return '00:00';
+  const twelveHourTime = /\b(?:at|around|about|by)?\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i.exec(message);
+  if (twelveHourTime) {
+    let hour = Number(twelveHourTime[1]) % 12;
+    if (twelveHourTime[3]!.toLowerCase().startsWith('p')) hour += 12;
+    return `${String(hour).padStart(2, '0')}:${twelveHourTime[2] ?? '00'}`;
+  }
+  const twentyFourHourTime = /\b([01]\d|2[0-3]):([0-5]\d)\b/.exec(message);
+  return twentyFourHourTime
+    ? `${twentyFourHourTime[1]}:${twentyFourHourTime[2]}`
+    : undefined;
+}
+
 function requestedTimeHasPassed(date: string, time: string, timeZone: string, now: Date) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
     return false;
@@ -176,7 +201,7 @@ export function createComposeReplySummary(
   const requestedDate = typeof query.date === 'string' ? query.date : undefined;
   const requestedTime = typeof query.preferredTime === 'string'
     ? query.preferredTime
-    : bookingState?.time ?? intelligence.booking?.preferredTime;
+    : bookingState?.time ?? intelligence.booking?.preferredTime ?? getExplicitRequestedTime(message);
   const bookingTimeFollowUp = isPendingMeetingTimeProposal(
     message,
     bookingState,
@@ -193,8 +218,30 @@ export function createComposeReplySummary(
   const calendarEvents = Array.isArray(calendarData.events)
     ? calendarData.events.filter(isRecord)
     : [];
-  const hasCalendarEvents = Array.isArray(calendarData.events);
   const resolvedCalendarTimeZone = calendarTimeZone ?? timeZone;
+  const claimedExistingSlot =
+    /\b(?:held|booked|reserved|confirmed)\b.{0,80}\b(?:slot|time|meeting|appointment)\b/i.test(message);
+  const requestedTokens = new Set(
+    message.toLowerCase().match(/[a-z]{4,}/g)?.filter((token) =>
+      !['held', 'booked', 'reserved', 'confirmed', 'slot', 'time', 'meeting', 'appointment', 'thursday', 'friday', 'monday', 'tuesday', 'wednesday', 'saturday', 'sunday'].includes(token),
+    ) ?? [],
+  );
+  const matchingExistingBooking = claimedExistingSlot && resolvedDate && requestedTime &&
+    calendarEvents.some((event) => {
+      if (!eventOverlapsRequestedTime(
+        event,
+        resolvedDate!,
+        requestedTime!,
+        bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+        resolvedCalendarTimeZone,
+      )) return false;
+      const title = typeof event.summary === 'string' ? event.summary.toLowerCase() : '';
+      if (!/\b(?:meeting|consultation|appointment|demo|session|hold|held|reserved|booked)\b/i.test(title)) {
+        return false;
+      }
+      return [...requestedTokens].some((token) => title.includes(token));
+    });
+  const hasCalendarEvents = Array.isArray(calendarData.events);
   if (!resolvedDate && !multipleWeekdayOptions) {
     resolvedDate = findRequestedWeekdayInRange(message, calendarQuery, resolvedCalendarTimeZone, now);
   }
@@ -303,13 +350,15 @@ export function createComposeReplySummary(
     requestedTime &&
     requestedTimeHasPassed(resolvedDate, requestedTime, resolvedCalendarTimeZone, now),
   );
-  const isFree = availabilityIntent && !requestedTimePassed
+  const isFree = availabilityIntent && !requestedTimePassed && !matchingExistingBooking
     ? schedulingIsFree ?? calendarIsFree ?? null
     : null;
   const lookupStatus = isFree !== null ? 'completed' : 'unknown';
 
   return {
-    intent: bookingTimeFollowUp
+    intent: matchingExistingBooking
+      ? 'calendar_lookup'
+      : bookingTimeFollowUp
       ? 'availability_booking'
       : availabilityIntent && intelligence.customerIntents.includes('demo_or_meeting_request')
         ? 'calendar_scheduling'
@@ -331,7 +380,7 @@ export function createComposeReplySummary(
     suggestedTimes: availabilityAlternatives,
     lookupStatus,
     ...(requestedTimePassed ? { requestedTimePassed: true } : {}),
-    bookingStatus: bookingState?.status ?? 'not_booked',
+    bookingStatus: matchingExistingBooking ? 'booked' : bookingState?.status ?? 'not_booked',
     ...(bookingState?.durationMinutes
       ? { durationMinutes: bookingState.durationMinutes }
       : {}),
@@ -1098,7 +1147,7 @@ function getFailedValidationCheckNames(checks: Record<string, unknown>) {
 class SynthesisResponseValidationError extends Error {
   readonly code = 'SYNTHESIS_RESPONSE_VALIDATION_FAILED';
 
-  constructor() {
+  constructor(readonly failedValidationChecks: string[]) {
     super('The generated response did not pass customer-response validation.');
     this.name = 'SynthesisResponseValidationError';
   }
@@ -1186,12 +1235,14 @@ export async function generateSynthesis(
         organizationalFacts: state.organizationalKnowledge,
         memoryFacts: memoryMatches.map(({ factText }) => factText),
         timeZone: availabilitySummary.timeZone ?? config.appTimeZone,
+        companyFacts: state.companyFacts,
         availability: {
           requestedTime: availabilitySummary.requestedTime,
           resolvedDate: availabilitySummary.resolvedDate,
           isFree: availabilitySummary.isFree,
           suggestedTimes: availabilitySummary.suggestedTimes,
           lookupStatus: availabilitySummary.lookupStatus,
+          bookingStatus: availabilitySummary.bookingStatus,
         },
         toolOutcomes: executionStates.map(({ tool, status, ...details }) => ({
           tool,
@@ -1207,7 +1258,7 @@ export async function generateSynthesis(
   const validateGeneratedResponse = (content: string) => isCustomerConversation
     ? shouldComposeCustomerReply
       ? { valid: true, checks: { finalReplyDelegatedToCustomerComposer: true } }
-      : validateCustomerReply(content, request.message)
+      : validateCustomerReply(content, request.message, state.companyFacts)
     : validateSynthesisResponse(content, request.message, analysis, executionStates);
   const crossSourceRequest = analysis.retrievalScope.some(({ tool }) => tool === 'gmail_search') &&
     analysis.retrievalScope.some(({ tool }) => tool === 'calendar_lookup');
@@ -1374,20 +1425,37 @@ export async function generateSynthesis(
   if (!aiResponse) {
     throw new Error('Synthesis completed without a response.');
   }
+  aiResponse = { ...aiResponse, content: ensureNairobiTimeZone(aiResponse.content) };
   const initialResponseValidation = validateGeneratedResponse(aiResponse.content);
   let responseValidation = initialResponseValidation;
   const validationRetryLimit = 2;
   let validationRetryCount = 0;
+  let validationFallbackUsed = false;
   let failedValidationChecks = getFailedValidationCheckNames(responseValidation.checks);
   while (!responseValidation.valid && validationRetryCount < validationRetryLimit &&
     failedValidationChecks.length > 0) {
     validationRetryCount += 1;
+    const rejectedCustomerDetails = findUnapprovedCustomerDetails(
+      aiResponse.content,
+      state.companyFacts,
+    );
+    const websiteMustBeOmitted = !shouldIncludeCompanyWebsite(
+      request.message,
+      latestIntelligence.customerIntents,
+    ) && containsCompanyWebsite(aiResponse.content, state.companyFacts);
+    const rejectedDetails = [
+      ...rejectedCustomerDetails,
+      ...(websiteMustBeOmitted
+        ? [{ type: 'url', value: state.companyFacts.website }]
+        : []),
+    ];
     logger.warn({
       flowId,
       userId: request.userId,
       provider: dependencies.aiProvider.constructor.name,
       attempt: validationRetryCount,
       failedChecks: failedValidationChecks,
+      ...(rejectedDetails.length ? { rejectedDetails } : {}),
     }, 'ai.synthesis.validation_retrying');
     try {
       aiResponse = await generateReplyWithRetry(dependencies.aiProvider, {
@@ -1400,7 +1468,11 @@ export async function generateSynthesis(
         context,
         organizationalKnowledge: state.organizationalKnowledge,
         contextualAnalysis,
-        systemPrompt: `${AI_SYSTEM_PROMPT}\n\nThe previous response failed these validation checks: ${failedValidationChecks.join(', ')}. Rewrite the complete response to the original request, satisfy every applicable check, answer all supported questions, and do not mention validation or this instruction.`,
+        systemPrompt: `${AI_SYSTEM_PROMPT}\n\nThe previous response failed these validation checks: ${failedValidationChecks.join(', ')}.${rejectedCustomerDetails.length
+          ? ` Remove these unapproved details: ${rejectedCustomerDetails.map(({ type, value }) => `${type} "${value}"`).join(', ')}.`
+          : ''}${websiteMustBeOmitted
+            ? ` Remove the website "${state.companyFacts.website}" because it is not useful for this request.`
+            : ''} Rewrite the complete response to the original request, satisfy every applicable check, answer all supported questions, and do not mention validation or this instruction.`,
         trace: async (event) => {
           if (!executionId) return;
           await executionTrace?.record(executionId, {
@@ -1432,6 +1504,7 @@ export async function generateSynthesis(
         }, 'ai.synthesis.validation_provider_retrying');
       }, 'synthesis');
       responseGenerationPath = 'model_synthesis';
+      aiResponse = { ...aiResponse, content: ensureNairobiTimeZone(aiResponse.content) };
       responseValidation = validateGeneratedResponse(aiResponse.content);
       failedValidationChecks = getFailedValidationCheckNames(responseValidation.checks);
     } catch (error) {
@@ -1446,31 +1519,68 @@ export async function generateSynthesis(
     }
   }
   if (!responseValidation.valid) {
-    if (executionId) {
-      await executionTrace?.record(executionId, {
-        stage: 'response_validation',
-        status: 'failed',
-        error: 'SynthesisResponseValidationError',
-        output: {
-          code: 'SYNTHESIS_RESPONSE_VALIDATION_FAILED',
-          generatedResponseChecks: summarizeValidationChecks(initialResponseValidation.checks),
-          semanticRetryCount: validationRetryCount,
-          lastRetryResponseChecks: validationRetryCount > 0
-            ? summarizeValidationChecks(responseValidation.checks)
-            : undefined,
-        },
-      });
+    const safeReply = isCustomerConversation &&
+        failedValidationChecks.length === 1 &&
+        failedValidationChecks[0] === 'noOutsideChatPromiseConfirmation'
+      ? createOutsideChatPromiseSafeReply(request.message)
+      : undefined;
+    const safeReplyValidation = safeReply
+      ? validateGeneratedResponse(safeReply)
+      : undefined;
+    if (safeReply && safeReplyValidation?.valid) {
+      logger.warn({
+        flowId,
+        userId: request.userId,
+        failedChecks: failedValidationChecks,
+        semanticRetryCount: validationRetryCount,
+        fallbackUsed: true,
+      }, 'ai.synthesis.validation_fallback_used');
+      aiResponse = {
+        ...aiResponse,
+        provider: 'policy',
+        model: 'outside-chat-promise-safe-fallback',
+        content: safeReply,
+      };
+      responseValidation = safeReplyValidation;
+      failedValidationChecks = [];
+      responseGenerationPath = 'validated_customer_fallback';
+      validationFallbackUsed = true;
+    } else {
+      if (executionId) {
+        await executionTrace?.record(executionId, {
+          stage: 'response_validation',
+          status: 'failed',
+          error: 'SynthesisResponseValidationError',
+          output: {
+            code: 'SYNTHESIS_RESPONSE_VALIDATION_FAILED',
+            generatedResponseChecks: summarizeValidationChecks(initialResponseValidation.checks),
+            semanticRetryCount: validationRetryCount,
+            lastRetryResponseChecks: validationRetryCount > 0
+              ? summarizeValidationChecks(responseValidation.checks)
+              : undefined,
+          },
+        });
+      }
+      throw new SynthesisResponseValidationError(failedValidationChecks);
     }
-    throw new SynthesisResponseValidationError();
   }
-  let finalResponseCategory = 'model_synthesis';
+  let finalResponseCategory = validationFallbackUsed
+    ? 'validated_customer_fallback'
+    : 'model_synthesis';
   if (shouldComposeCustomerReply) {
     const independentLatestIntent = hasNonSchedulingCustomerIntent(latestIntelligence.customerIntents) &&
       !latestIntelligence.customerIntents.some((intent) =>
         ['availability_question', 'demo_or_meeting_request'].includes(intent));
+    const organizationalCustomerReply = state.isProjectEnquiry ||
+      (state.organizationalKnowledge.length > 0 && latestIntelligence.customerIntents.some((intent) =>
+        intent === 'existing_client_support' ||
+        intent === 'general_services_question' ||
+        intent === 'sales_enquiry' ||
+        intent === 'pricing_question'));
     const summary = independentLatestIntent
       ? {
           ...availabilitySummary,
+          intent: organizationalCustomerReply ? 'organizational_enquiry' : availabilitySummary.intent,
           requestedTime: null,
           isFree: null,
           bookingStatus: 'not_booked',
@@ -1479,7 +1589,9 @@ export async function generateSynthesis(
           alternatives: [],
           suggestedTimes: [],
         }
-      : availabilitySummary;
+      : organizationalCustomerReply
+        ? { ...availabilitySummary, intent: 'organizational_enquiry' }
+        : availabilitySummary;
     if (executionId) {
       await executionTrace?.record(executionId, {
         stage: 'compose_reply',
@@ -1507,6 +1619,7 @@ export async function generateSynthesis(
         summary,
         draftResponse: aiResponse.content,
         organizationalKnowledge: state.organizationalKnowledge,
+        companyFacts: state.companyFacts,
         memoryFacts: memoryMatches.map(({ factText }) => factText),
         toolOutcomes: executionStates.map(({ tool, status, ...details }) => ({
           tool,
@@ -1585,12 +1698,15 @@ export async function generateSynthesis(
       input: { generatedResponseLength: aiResponse.content.length },
       output: {
         ...responseValidation,
-        replaced: false,
+        replaced: validationFallbackUsed,
         initialValidation: initialResponseValidation,
         semanticRetryCount: validationRetryCount,
         provider: aiResponse.provider,
         model: aiResponse.model,
-        fallbackUsed: false,
+        fallbackUsed: validationFallbackUsed,
+        ...(validationFallbackUsed
+          ? { replacedFailedChecks: getFailedValidationCheckNames(initialResponseValidation.checks) }
+          : {}),
         evidenceEvaluationOutcome,
         clarificationRequested: false,
         finalResponseCategory,
@@ -1604,7 +1720,7 @@ export async function generateSynthesis(
       output: {
         provider: aiResponse.provider,
         model: aiResponse.model,
-        fallbackUsed: false,
+        fallbackUsed: validationFallbackUsed,
       },
     });
     await executionTrace?.record(executionId, {
@@ -1622,14 +1738,14 @@ export async function generateSynthesis(
         executionId,
         flowId,
         toolNames: executionStates.map(({ tool }) => tool),
-        fallbackUsed: false,
+        fallbackUsed: validationFallbackUsed,
         evidenceEvaluationOutcome,
         clarificationRequested: false,
         finalResponseCategory,
       },
     });
   }
-  logger.info({ flowId, userId: request.userId, provider: aiResponse.provider, model: aiResponse.model, durationMs: timings.synthesisMs, responseLength: aiResponse.content.length, succeeded: true, fallback: false }, 'ai.synthesis.completed');
+  logger.info({ flowId, userId: request.userId, provider: aiResponse.provider, model: aiResponse.model, durationMs: timings.synthesisMs, responseLength: aiResponse.content.length, succeeded: true, fallback: validationFallbackUsed }, 'ai.synthesis.completed');
   logger.info({
     flowId,
     userId: request.userId,
@@ -1701,7 +1817,7 @@ export async function generateSynthesis(
     deliveryMessageId,
     sentByAi: deliveryStatus === 'accepted' || deliveryStatus === 'simulated' ||
       Boolean(request.conversationKey),
-    fallbackUsed: false,
+    fallbackUsed: validationFallbackUsed,
   };
 }
 

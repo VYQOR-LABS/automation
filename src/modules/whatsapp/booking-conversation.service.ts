@@ -504,6 +504,14 @@ export class BookingConversationService {
   }): Promise<BookingConversationResult> {
     const text = input.message.trim();
     if (!text) return { handled: false };
+    const intents = detectCustomerIntents(text);
+    if (
+      hasNonSchedulingCustomerIntent(intents) &&
+      intents.some((intent) =>
+        ['availability_question', 'demo_or_meeting_request'].includes(intent))
+    ) {
+      return { handled: false };
+    }
     const senderPhone = input.senderPhone.replace(/\D/g, '');
     if (!senderPhone) throw new Error('WhatsApp sender phone must contain digits.');
     const now = this.now();
@@ -525,7 +533,7 @@ export class BookingConversationService {
         const hadActiveState = Boolean(state && isActive(state));
         if (
           hadActiveState &&
-          hasNonSchedulingCustomerIntent(detectCustomerIntents(text))
+          hasNonSchedulingCustomerIntent(intents)
         ) {
           return { state, result: { handled: false, pending: true } };
         }

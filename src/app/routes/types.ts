@@ -10,6 +10,9 @@ import type { BookingConversationService } from '../../modules/whatsapp/booking-
 import type { ExecutionTraceService } from '../../modules/observability/execution-trace.service.js';
 import type { ConversationMemoryService } from '../../modules/conversation/conversation-memory.service.js';
 import type { ActionGateway } from '../../modules/actions/action-gateway.js';
+import type { BusinessKnowledgeServiceContract } from '../../modules/organization/business-knowledge.service.js';
+import type { CompanyFactsServiceContract } from '../../modules/organization/company-facts.service.js';
+import type { UrgentConversationServiceContract } from '../../modules/observability/urgent-conversation.service.js';
 
 export type GoogleAuthServiceContract = Pick<
   GoogleAuthService,
@@ -37,6 +40,9 @@ export type AppRouteContext = {
   toolRegistry: ToolRegistry;
   validationErrorResponse: Record<string, unknown>;
   executionTrace: ExecutionTraceService;
+  businessKnowledgeService: BusinessKnowledgeServiceContract;
+  companyFactsService: CompanyFactsServiceContract;
+  urgentConversationService: UrgentConversationServiceContract;
   conversationMemoryService: Pick<
     ConversationMemoryService,
     | 'prepareTurn'

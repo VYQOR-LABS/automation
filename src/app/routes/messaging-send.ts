@@ -20,16 +20,16 @@ export async function registerMessageSendRoute(api: FastifyInstance, context: Ap
             {
               type: 'object',
               properties: {
-                to: { type: 'string', minLength: 1, description: 'Recipient phone number in international format.', example: '+15551234567' },
+                to: { type: 'string', minLength: 1, description: 'Recipient phone number in international format.', example: 'PHONE_NUMBER_IN_INTERNATIONAL_FORMAT' },
                 text: { type: 'string', minLength: 1, description: 'Text body to send.', example: 'Hello from Vico AI!' },
               },
               required: ['to', 'text'],
-              example: { to: '+254791614036', text: 'Hello from Vico AI!' },
+              example: { to: 'PHONE_NUMBER_IN_INTERNATIONAL_FORMAT', text: 'Hello there.' },
             },
             {
               type: 'object',
               properties: {
-                to: { type: 'string', minLength: 1, description: 'Recipient phone number in international format.', example: '+254791614036' },
+                to: { type: 'string', minLength: 1, description: 'Recipient phone number in international format.', example: 'PHONE_NUMBER_IN_INTERNATIONAL_FORMAT' },
                 type: { type: 'string', enum: ['template'], example: 'template' },
                 template: {
                   type: 'object',
@@ -52,7 +52,7 @@ export async function registerMessageSendRoute(api: FastifyInstance, context: Ap
               },
               required: ['to', 'type', 'template'],
               example: {
-                to: '+254791614036',
+                to: 'PHONE_NUMBER_IN_INTERNATIONAL_FORMAT',
                 type: 'template',
                 template: {
                   name: 'hello_world',

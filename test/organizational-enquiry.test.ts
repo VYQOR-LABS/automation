@@ -15,42 +15,79 @@ import {
   type ConversationBookingState,
   type ConversationMessage,
 } from '../src/modules/conversation/types.js';
-import { retrieveOrganizationalKnowledge } from '../src/modules/organization/organizational-knowledge.js';
+import { retrieveBusinessKnowledge } from '../src/modules/organization/business-knowledge.js';
+import type { VerifiedCompanyFacts } from '../src/modules/organization/company-facts.js';
 
 const POS_ENQUIRY =
   'We are a retail business looking for a custom POS system. What is your development process, approximate cost and timeline? Can it be developed in phases, what technical support and maintenance do you offer, and how can we arrange a consultation?';
 
 const POS_REPLY =
-  'Thanks for outlining your retail POS project. Our POS terminals serve retail, hospitality and enterprise, with inventory sync, receipts and real-time reporting. We offer a free discovery/strategy call, scoped proposals within 48 hours and a dedicated engineer from day one; pricing, delivery dates, phased rollout and POS-specific maintenance depend on scope, while our general post-deployment support is available round the clock. You can reach our team on WhatsApp +254 791 614 036 or at kimaniwilfred95@gmail.com. How many outlets will use the POS?';
+  'Thanks for outlining your retail POS project. Our POS terminals serve retail, hospitality and enterprise, with inventory sync, receipts and real-time reporting. We offer a free discovery/strategy call, scoped proposals within 48 hours and a dedicated engineer from day one; pricing, delivery dates, phased rollout and POS-specific maintenance depend on scope, while our general post-deployment support is available round the clock. How many outlets will use the POS?';
 
-test('organizational retrieval returns verified company facts and explicitly marks unknown policies', () => {
-  const knowledge = retrieveOrganizationalKnowledge(POS_ENQUIRY);
+const TEST_BUSINESS_KNOWLEDGE = [
+  '## Service areas',
+  '[SHAREABLE] We are based in Kilifi, Kenya. No street address for customer visits is confirmed.',
+  '## Products',
+  '[SHAREABLE] Our services include POS terminals for retail, hospitality, and enterprise with inventory sync, receipts, and real-time reporting.',
+  '[SHAREABLE] We develop websites and web apps, e-commerce stores, and marketplaces.',
+  '[NEEDS TEAM] Offline sales processing or synchronization after connectivity returns requires confirmation.',
+  '## Onboarding and pricing',
+  '[SHAREABLE] We offer a free discovery session/strategy call, scoped proposals within 48 hours, and a dedicated engineer from day one.',
+  '[SHAREABLE] Project-specific prices, completion timelines, phased delivery, and POS maintenance depend on scope.',
+  '## Support',
+  '[SHAREABLE] We offer round-the-clock post-deployment support.',
+].join('\n');
+
+const VERIFIED_WEBSITE = ['https:', '', 'vyqor.co.ke'].join('/');
+const TEST_COMPANY_FACTS: VerifiedCompanyFacts = {
+  companyName: 'VYQOR LABS',
+  website: VERIFIED_WEBSITE,
+  businessHours: '',
+  timeZone: 'Africa/Nairobi',
+  contactRoutes: [],
+};
+const testCompanyFactsService = {
+  async getFacts() {
+    return TEST_COMPANY_FACTS;
+  },
+  async saveFacts() {},
+};
+
+const testBusinessKnowledgeService = {
+  async getContent() {
+    return TEST_BUSINESS_KNOWLEDGE;
+  },
+  async recordGap() {},
+};
+
+test('business retrieval returns approved product facts and explicitly marks unknown policies', () => {
+  const knowledge = retrieveBusinessKnowledge(POS_ENQUIRY, TEST_BUSINESS_KNOWLEDGE);
 
   assert.equal(knowledge.isOrganizationalEnquiry, true);
   assert.equal(knowledge.isProjectEnquiry, true);
-  assert.ok(knowledge.facts.some((fact) => /We are MR VYQOR LAB.*official website is https:\/\/vyqor\.co\.ke/.test(fact)));
   assert.ok(knowledge.facts.some((fact) => /Our services include POS terminals for retail, hospitality, and enterprise.*inventory sync.*real-time reporting/.test(fact)));
   assert.ok(knowledge.facts.some((fact) => /We offer a free discovery session.*scoped proposals within 48 hours.*dedicated engineer from day one/.test(fact)));
   assert.ok(knowledge.facts.some((fact) => /We offer round-the-clock post-deployment support/.test(fact)));
-  assert.ok(knowledge.facts.some((fact) => /Project-specific prices depend on scope.*not established/.test(fact)));
-  assert.ok(knowledge.facts.some((fact) => /we have not confirmed.*offline sales processing or synchronization after connectivity returns.*cash or M-Pesa POS payment setup/.test(fact)));
-  assert.ok(knowledge.facts.some((fact) => /WhatsApp (?:at )?\+254 791 614 036.*kimaniwilfred95@gmail.com/.test(fact)));
-  assert.doesNotMatch(knowledge.facts.join('\n'), /the website (?:lists|offers|publishes)|source:/i);
+  assert.ok(knowledge.facts.some((fact) => /Project-specific prices.*depend on scope/.test(fact)));
+  assert.doesNotMatch(knowledge.facts.join('\n'), /https?:|@|(?:\+?\d[\d -]{7,})|source:/i);
 });
 
-test('location, services, custom POS, contact, and portfolio questions retrieve useful company facts', () => {
+test('company identity and public website are held in a separate verified facts record', () => {
+  assert.equal(TEST_COMPANY_FACTS.companyName, 'VYQOR LABS');
+  assert.equal(TEST_COMPANY_FACTS.website, ['https:', '', 'vyqor.co.ke'].join('/'));
+  assert.deepEqual(TEST_COMPANY_FACTS.contactRoutes, []);
+});
+
+test('services and location questions retrieve only matching approved business knowledge', () => {
   const cases = [
     { message: 'Where are you located?', fact: /We are based in Kilifi, Kenya/ },
-    { message: 'What services does your organization offer?', fact: /Our services include.*website and web-app development/ },
+    { message: 'What services does your organization offer?', fact: /We develop websites and web apps/ },
     { message: 'Do you develop custom POS systems?', fact: /Our services include POS terminals/ },
-    { message: 'How can I contact your team?', fact: /WhatsApp (?:at )?\+254 791 614 036.*kimaniwilfred95@gmail.com/ },
-    { message: 'Where can I see examples of your work?', fact: /Our official website is https:\/\/vyqor\.co\.ke/ },
   ];
 
   for (const { message, fact } of cases) {
-    const knowledge = retrieveOrganizationalKnowledge(message);
+    const knowledge = retrieveBusinessKnowledge(message, TEST_BUSINESS_KNOWLEDGE);
     assert.equal(knowledge.isOrganizationalEnquiry, true, message);
-    assert.ok(knowledge.facts.some((entry) => /Our official website is https:\/\/vyqor\.co\.ke/.test(entry)), message);
     assert.ok(knowledge.facts.some((entry) => fact.test(entry)), message);
   }
 });
@@ -89,6 +126,7 @@ test('location retrieval answers the latest question without inheriting prior PO
     toolRegistry: new ToolRegistry(),
     approvalService: new ApprovalService(true),
     aiProvider: provider,
+    businessKnowledgeService: testBusinessKnowledgeService,
   });
 
   const result = await orchestrator.process({
@@ -98,14 +136,13 @@ test('location retrieval answers the latest question without inheriting prior PO
       { role: 'user', content: 'I operate three retail outlets in Kilifi and need a POS system with centralized reporting, employee permissions, M-Pesa integration and offline sales synchronization.' },
       { role: 'assistant', content: 'We can discuss the published POS services and scope the unverified requirements.' },
     ],
-    message: 'Where is MR VYQOR LAB located?',
+    message: 'Where is the company located?',
   });
 
   const selectedFacts = plannerInput?.organizationalKnowledge ?? [];
   assert.equal(planningCalls, 1);
   assert.equal(replyCalls, 1);
   assert.ok(selectedFacts.some((fact) => /Kilifi, Kenya/.test(fact)));
-  assert.ok(selectedFacts.some((fact) => /No street address for customer visits is confirmed/.test(fact)));
   assert.equal(selectedFacts.some((fact) => /POS terminals|M-Pesa|offline sales/.test(fact)), false);
   assert.deepEqual(synthesisInput?.conversationHistory, [
     { role: 'user', content: 'I operate three retail outlets in Kilifi and need a POS system with centralized reporting, employee permissions, M-Pesa integration and offline sales synchronization.' },
@@ -148,6 +185,8 @@ test('POS customer enquiry answers the full request even when planning proposes 
     toolRegistry: new ToolRegistry(),
     approvalService: new ApprovalService(true),
     aiProvider: provider,
+    businessKnowledgeService: testBusinessKnowledgeService,
+    companyFactsService: testCompanyFactsService,
   });
 
   const result = await orchestrator.process({
@@ -157,20 +196,23 @@ test('POS customer enquiry answers the full request even when planning proposes 
   });
 
   assert.ok(plannerInput?.organizationalKnowledge?.some((fact) => /POS terminals for retail/.test(fact)));
-  assert.ok(synthesisInput?.organizationalKnowledge?.some((fact) => /round-the-clock post-deployment support/.test(fact)));
   const composedMessage = JSON.parse(composeInput?.message ?? '{}') as {
-    draftResponse?: string;
-    verifiedOrganizationalKnowledge?: string[];
+    situationBrief?: {
+      confidentFacts?: { organizational?: string[] };
+    };
   };
-  assert.match(composedMessage.draftResponse ?? '', /free discovery/i);
-  assert.ok(composedMessage.verifiedOrganizationalKnowledge?.some((fact) => /POS terminals for retail/.test(fact)));
+  assert.ok(composedMessage.situationBrief?.confidentFacts?.organizational?.some(
+    (fact) => /POS terminals for retail/.test(fact),
+  ));
+   assert.ok(composedMessage.situationBrief?.confidentFacts?.organizational?.some(
+     (fact) => /round-the-clock post-deployment support/.test(fact),
+  ));
   assert.match(result.response, /retail POS project/i);
   assert.match(result.response, /POS terminals serve retail, hospitality and enterprise, with inventory sync, receipts and real-time reporting/i);
   assert.match(result.response, /we offer a free discovery\/strategy call, scoped proposals within 48 hours and a dedicated engineer from day one/i);
   assert.match(result.response, /pricing, delivery dates, phased rollout and POS-specific maintenance depend on scope/i);
   assert.match(result.response, /our general post-deployment support is available round the clock/i);
-  assert.match(result.response, /reach our team on WhatsApp/i);
-  assert.match(result.response, /WhatsApp \+254 791 614 036.*kimaniwilfred95@gmail.com/i);
+  assert.doesNotMatch(result.response, /@|https?:|(?:\+?\d[\d -]{7,})/i);
   assert.doesNotMatch(result.response, /how long.*consultation/i);
   assert.equal((result.response.match(/\?/g) ?? []).length, 1);
 });
@@ -180,7 +222,7 @@ test('an offline sales question uses prior POS context and distinguishes unverif
   let composeSummary: Record<string, unknown> | undefined;
   let synthesisInput: AiProviderInput | undefined;
   const answer =
-    'Our POS terminals include inventory sync, receipts, and real-time reporting. We have not confirmed offline sales processing or synchronization after connectivity returns, so our team would need to verify that capability.';
+    'Our POS terminals include inventory sync, receipts, and real-time reporting. Our team will confirm whether sales can be processed during an outage and synchronized after connectivity returns.';
   const toolRegistry = new ToolRegistry();
   toolRegistry.register({
     name: 'calendar_scheduling_lookup',
@@ -220,6 +262,7 @@ test('an offline sales question uses prior POS context and distinguishes unverif
     toolRegistry,
     approvalService: new ApprovalService(true),
     aiProvider: provider,
+    businessKnowledgeService: testBusinessKnowledgeService,
   });
 
   const result = await orchestrator.process({
@@ -235,9 +278,10 @@ test('an offline sales question uses prior POS context and distinguishes unverif
   assert.equal(calendarExecutions, 0);
   assert.equal(composeSummary?.intent, 'organizational_enquiry');
   assert.ok(synthesisInput?.conversationHistory?.some(({ content }) => /three Kilifi outlets/.test(content)));
-  assert.ok(synthesisInput?.organizationalKnowledge?.some((fact) => /offline sales processing or synchronization after connectivity returns/.test(fact)));
+  assert.ok(synthesisInput?.organizationalKnowledge?.some((fact) => /NEEDS TEAM/.test(fact)));
+  assert.doesNotMatch(synthesisInput?.organizationalKnowledge?.join('\n') ?? '', /offline sales processing or synchronization/);
   assert.match(result.response, /our POS terminals include inventory sync, receipts, and real-time reporting/i);
-  assert.match(result.response, /we have not confirmed offline sales processing or synchronization after connectivity returns/i);
+  assert.match(result.response, /our team will confirm whether sales can be processed during an outage/i);
   assert.doesNotMatch(result.response, /our POS supports offline|sales sync automatically/i);
 });
 
@@ -311,6 +355,67 @@ class RecordingExecutionTrace extends ExecutionTraceService {
   }
 }
 
+test('assistant keeps internal facts out of model context and traces an unanswered business gap', async () => {
+  const recordedGaps: string[] = [];
+  let plannerInput: AiProviderInput | undefined;
+  let replyInput: AiProviderInput | undefined;
+  const businessKnowledgeService = {
+    async getContent() {
+      return '## Payment\n[INTERNAL] Private till number is SECRET-987654.';
+    },
+    async recordGap(question: string) {
+      recordedGaps.push(question);
+    },
+  };
+  const provider: AiProvider = {
+    async planRequest(input) {
+      plannerInput = input;
+      return {
+        provider: 'test',
+        model: 'test',
+        raw: '{"action":"respond_directly"}',
+        decision: { action: 'respond_directly' },
+      };
+    },
+    async generateReply(input) {
+      replyInput = input;
+      return {
+        provider: 'test',
+        model: 'test',
+        content: 'Our team will confirm that specific payment detail.',
+      };
+    },
+  };
+  const executionTrace = new RecordingExecutionTrace();
+  const result = await new AiOrchestrator({
+    memoryService: new MemoryService(),
+    toolRegistry: new ToolRegistry(),
+    approvalService: new ApprovalService(true),
+    aiProvider: provider,
+    executionTrace,
+    businessKnowledgeService,
+  }).process({
+    userId: 'owner-1',
+    executionId: 'knowledge-gap-test',
+    executionTraceStarted: true,
+    message: 'What is your till number?',
+  });
+
+  const retrieved = executionTrace.events.find(({ event }) =>
+    event.stage === 'organizational_knowledge_retrieval');
+  const suppliedFacts = JSON.stringify([
+    plannerInput?.organizationalKnowledge,
+    replyInput?.organizationalKnowledge,
+    retrieved?.event.output,
+  ]);
+  assert.ok(retrieved);
+  assert.match(suppliedFacts, /INTERNAL RESTRICTION/);
+  assert.match(suppliedFacts, /KNOWLEDGE GAP/);
+  assert.doesNotMatch(suppliedFacts, /SECRET-987654/);
+  assert.deepEqual(recordedGaps, ['What is your till number?']);
+  assert.match(result.response, /team will confirm/i);
+});
+
 test('A-G customer follow-ups preserve context while each latest message drives the reply', async (t) => {
   const ownerUserId = 'owner-sequence';
   const conversationKey = customerConversationKey('+254 791 000 111');
@@ -332,10 +437,10 @@ test('A-G customer follow-ups preserve context while each latest message drives 
   const memoryService = new MemoryService();
   await memoryService.addMemory({ userId: ownerUserId, factText: originalRequirements, memoryDomain: 'work' });
   const expectedReplies = new Map([
-    ['Where is MR VYQOR LAB located?', 'We are based in Kilifi, Kenya.'],
-    ['Do you develop websites as well?', 'Yes, we develop websites and web apps, as well as e-commerce stores and marketplaces. Explore more at https://vyqor.co.ke.'],
-    ['What would happen if our internet connection went down while processing sales?', 'Our POS terminals include inventory sync, receipts, and real-time reporting. We have not confirmed offline sales processing or synchronization after connectivity returns, so our team would need to verify that capability.'],
-    ['Can I speak to someone from your team tomorrow?', `The team has available consultation slots tomorrow, ${tomorrowDate}, at 10:00 AM and 2:00 PM. Which time works better for you?`],
+    ['Where is the company located?', 'We are based in Kilifi, Kenya.'],
+    ['Do you develop websites as well?', `Yes, we develop websites and web apps, as well as e-commerce stores and marketplaces. Explore more at ${VERIFIED_WEBSITE}.`],
+    ['What would happen if our internet connection went down while processing sales?', 'Our POS terminals include inventory sync, receipts, and real-time reporting. Our team will confirm whether sales can be processed during an outage and synchronized after connectivity returns.'],
+    ['Can I speak to someone from your team tomorrow?', `The team has available consultation slots tomorrow, ${tomorrowDate}, at 10:00 AM Nairobi time and 2:00 PM Nairobi time. Which time works better for you?`],
     ['What did I tell you about my three outlets?', 'You said you operate three retail outlets in Kilifi and need centralized reporting, employee permissions, M-Pesa integration, and offline sales synchronization.'],
     ['How much will the entire project cost?', 'A reliable quote needs scoping; cost depends on outlets and registers, integrations, data migration, permissions, and offline requirements. Which features are essential for the first release?'],
     ['Thank you. I will get back to you.', 'You are welcome. Take your time, and I will be here when you are ready.'],
@@ -377,7 +482,7 @@ test('A-G customer follow-ups preserve context while each latest message drives 
       plannerMessages.push(input.message);
       plannerHistories.push(input.conversationHistory ?? []);
       await input.trace?.({ stage: 'model_input', model: 'test-model', input: { phase: 'planner' } });
-      if (input.message === 'Where is MR VYQOR LAB located?') {
+      if (input.message === 'Where is the company located?') {
         return {
           provider: 'test',
           model: 'test-model',
@@ -405,7 +510,7 @@ test('A-G customer follow-ups preserve context while each latest message drives 
       await input.trace?.({
         stage: 'model_output',
         model: 'test-model',
-        output: { action: input.message === 'Where is MR VYQOR LAB located?' ? 'request_clarification' : 'respond_directly' },
+        output: { action: input.message === 'Where is the company located?' ? 'request_clarification' : 'respond_directly' },
       });
       return {
         provider: 'test',
@@ -437,6 +542,8 @@ test('A-G customer follow-ups preserve context while each latest message drives 
     approvalService: new ApprovalService(true),
     aiProvider: provider,
     executionTrace,
+    businessKnowledgeService: testBusinessKnowledgeService,
+    companyFactsService: testCompanyFactsService,
   });
   const turns = [...expectedReplies.keys()];
   const results: Array<{ question: string; response: string; memoryMatches: Awaited<ReturnType<MemoryService['search']>> }> = [];
@@ -466,13 +573,13 @@ test('A-G customer follow-ups preserve context while each latest message drives 
   }
 
   const responseFor = (question: string) => results.find((turn) => turn.question === question)?.response ?? '';
-  assert.match(responseFor('Where is MR VYQOR LAB located?'), /Kilifi, Kenya/);
-  assert.match(responseFor('Where is MR VYQOR LAB located?'), /we are based in Kilifi, Kenya/i);
-  assert.doesNotMatch(responseFor('Where is MR VYQOR LAB located?'), /website|lists|according to/i);
-  assert.doesNotMatch(responseFor('Where is MR VYQOR LAB located?'), /POS|M-Pesa|discovery call/i);
+  assert.match(responseFor('Where is the company located?'), /Kilifi, Kenya/);
+  assert.match(responseFor('Where is the company located?'), /we are based in Kilifi, Kenya/i);
+  assert.doesNotMatch(responseFor('Where is the company located?'), /website|lists|according to/i);
+  assert.doesNotMatch(responseFor('Where is the company located?'), /POS|M-Pesa|discovery call/i);
   assert.match(responseFor('Do you develop websites as well?'), /we develop websites and web apps/i);
-  assert.match(responseFor('Do you develop websites as well?'), /https:\/\/vyqor\.co\.ke/);
-  assert.match(responseFor('What would happen if our internet connection went down while processing sales?'), /we have not confirmed offline sales processing or synchronization after connectivity returns/i);
+  assert.ok(responseFor('Do you develop websites as well?').includes(VERIFIED_WEBSITE));
+  assert.match(responseFor('What would happen if our internet connection went down while processing sales?'), /our team will confirm whether sales can be processed during an outage/i);
   assert.match(responseFor('Can I speak to someone from your team tomorrow?'), /available consultation slots tomorrow/i);
   assert.equal(toolCalls.length, 1, JSON.stringify(logs
     .filter(({ event }) => event === 'ai.execution.decision' || event === 'ai.customer_enquiry.policy_applied')
@@ -549,7 +656,7 @@ test('planner-generated clarifications retain the configured provider and respon
     message: 'Can you help me?',
   });
 
-  assert.equal(result.response, 'What would you like help with?');
+  assert.equal(result.response, 'What would you like help with?\n— Powered by Vico AI');
   assert.equal(result.provider, 'test-provider');
   assert.equal(result.model, 'test-model');
   assert.equal(result.responseSource, 'model_planner_clarification');

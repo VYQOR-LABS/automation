@@ -10,8 +10,8 @@ test('serves public HTML pages with canonical URLs and working internal links', 
     const cases = [
       {
         url: '/',
-        title: '<title>Vico AI | AI assistant for connected services</title>',
-        section: 'AI-powered assistant designed to help users manage',
+        title: '<title>Vico AI | Intelligence for connected workflows</title>',
+        section: 'Vico AI is an AI-powered assistant service that brings messaging workflows',
       },
       {
         url: '/privacy-policy',
@@ -43,7 +43,7 @@ test('serves public HTML pages with canonical URLs and working internal links', 
           'Sharing and transfers of Google user data',
           'Retention, revocation, and deletion of Google data',
           'Limited Use requirements',
-          'kimaniwilfred95@gmail.com',
+          'approved contact route shared by the service operator',
         ]) {
           assert.ok(body.includes(disclosure), `privacy policy omits ${disclosure}`);
         }

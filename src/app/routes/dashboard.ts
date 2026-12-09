@@ -8,6 +8,8 @@ import { ExecutionTraceService } from '../../modules/observability/execution-tra
 import { resolveWeekdayCalendarDate } from '../../modules/google/calendar/time-range.js';
 import { CustomerReplyValidationError } from '../../modules/whatsapp/compose-reply.js';
 import { ModelCallError } from '../../modules/ai/provider/retry.js';
+import { parseBusinessKnowledge } from '../../modules/organization/business-knowledge.js';
+import { validateCompanyFacts, type VerifiedCompanyFacts } from '../../modules/organization/company-facts.js';
 import { holdModelFailureForHuman } from './model-failure.js';
 import type { AppRouteContext } from './types.js';
 
@@ -32,6 +34,27 @@ const conversationKeySchema = z.object({
   conversationKey: z.string().trim().min(1).max(255),
 }).strict();
 const heldMessageIdSchema = z.object({ id: z.string().uuid() }).strict();
+const urgentConversationIdSchema = z.object({ id: z.string().uuid() }).strict();
+const knowledgeBaseBodySchema = z.object({
+  content: z.string().max(50_000),
+}).strict();
+const knowledgeGapIdSchema = z.object({ id: z.string().uuid() }).strict();
+const knowledgeGapFactSchema = z.object({
+  section: z.string().trim().min(1).max(120).regex(/^[^\r\n#]+$/),
+  status: z.enum(['shareable', 'internal', 'needs_team']),
+  content: z.string().trim().min(1).max(2000).regex(/^[^\r\n]+$/),
+}).strict();
+const companyFactsBodySchema = z.object({
+  companyName: z.string().trim().min(1).max(160),
+  website: z.string().trim().max(255),
+  businessHours: z.string().trim().max(200),
+  timeZone: z.string().trim().min(1).max(100),
+  contactRoutes: z.array(z.object({
+    type: z.enum(['phone', 'email', 'whatsapp', 'payment']),
+    label: z.string().trim().min(1).max(80),
+    value: z.string().trim().min(1).max(160),
+  }).strict()).max(20),
+}).strict();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -136,6 +159,81 @@ export async function registerDashboardRoutes(
         },
       ],
     };
+  });
+
+  api.get('/api/dashboard/knowledge-base', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    reply.header('cache-control', 'no-store');
+    return { content: await context.businessKnowledgeService.getContent() };
+  });
+
+  api.get('/api/dashboard/company-facts', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    reply.header('cache-control', 'no-store');
+    return { facts: await context.companyFactsService.getFacts() };
+  });
+
+  api.put('/api/dashboard/company-facts', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const facts = companyFactsBodySchema.parse(request.body) satisfies VerifiedCompanyFacts;
+    try {
+      validateCompanyFacts(facts);
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'invalid_company_facts',
+        message: error instanceof Error ? error.message : 'Company facts are invalid.',
+      });
+    }
+    await context.companyFactsService.saveFacts(facts);
+    return { saved: true };
+  });
+
+  api.get('/api/dashboard/urgent-conversations', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    reply.header('cache-control', 'no-store');
+    return { conversations: await context.urgentConversationService.listOpen() };
+  });
+
+  api.post('/api/dashboard/urgent-conversations/:id/resolve', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const { id } = urgentConversationIdSchema.parse(request.params);
+    if (!await context.urgentConversationService.resolve(id)) {
+      return reply.code(404).send({ error: 'urgent_conversation_not_found' });
+    }
+    return { resolved: true };
+  });
+
+  api.put('/api/dashboard/knowledge-base', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const { content } = knowledgeBaseBodySchema.parse(request.body);
+    try {
+      parseBusinessKnowledge(content);
+    } catch (error) {
+      return reply.code(400).send({
+        error: 'invalid_knowledge_base',
+        message: error instanceof Error ? error.message : 'Knowledge base format is invalid.',
+      });
+    }
+    await context.businessKnowledgeService.saveContent(content);
+    return { saved: true };
+  });
+
+  api.get('/api/dashboard/knowledge-gaps', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    reply.header('cache-control', 'no-store');
+    return { gaps: await context.businessKnowledgeService.listOpenGaps() };
+  });
+
+  api.post('/api/dashboard/knowledge-gaps/:id/fact', async (request, reply) => {
+    if (!await authorizeDashboard(request, reply)) return;
+    const { id } = knowledgeGapIdSchema.parse(request.params);
+    const fact = knowledgeGapFactSchema.parse(request.body);
+    const saved = await context.businessKnowledgeService.saveFactForGap({
+      gapId: id,
+      ...fact,
+    });
+    if (!saved) return reply.code(404).send({ error: 'knowledge_gap_not_found' });
+    return { saved: true, content: saved.content };
   });
 
   api.get('/api/dashboard/executions', async (request, reply) => {
@@ -296,6 +394,12 @@ export async function registerDashboardRoutes(
           errorName: holdError instanceof Error ? holdError.name : 'UnknownError',
         }, 'dashboard.held_message_persistence_failed');
       }
+      const failedValidationChecks =
+        error instanceof Error && 'failedValidationChecks' in error &&
+        Array.isArray(error.failedValidationChecks) &&
+        error.failedValidationChecks.every((check): check is string => typeof check === 'string')
+          ? error.failedValidationChecks
+          : undefined;
       logger.error({
         executionId,
         errorName: error instanceof Error ? error.name : 'UnknownError',
@@ -312,6 +416,7 @@ export async function registerDashboardRoutes(
               failedValidationDetails: error.failedValidationDetails,
             }
           : {}),
+        ...(failedValidationChecks ? { failedValidationChecks } : {}),
       }, 'dashboard.execution.failed');
     });
     return { executionId, status: 'accepted' };

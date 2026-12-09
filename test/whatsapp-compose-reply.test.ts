@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AiProviderInput } from '../src/modules/ai/provider.js';
 import {
+  ensureNairobiTimeZone,
   validateCustomerReply,
 } from '../src/modules/ai/customer-response-rules.js';
 import {
@@ -11,6 +12,15 @@ import {
   composeReply,
   type ComposeReplySummary,
 } from '../src/modules/whatsapp/compose-reply.js';
+import type { VerifiedCompanyFacts } from '../src/modules/organization/company-facts.js';
+
+const TEST_COMPANY_FACTS: VerifiedCompanyFacts = {
+  companyName: 'VYQOR LABS',
+  website: ['https:', '', 'vyqor.co.ke'].join('/'),
+  businessHours: '',
+  timeZone: 'Africa/Nairobi',
+  contactRoutes: [],
+};
 
 const defaultSummary: ComposeReplySummary = {
   intent: 'general_response',
@@ -45,6 +55,7 @@ function compose(
     toolOutcomes?: Array<{ tool: string; status: string; resultCount?: number }>;
     conversationHistory?: Array<{ role: string; content: string }>;
     conversationSummary?: string;
+    companyFacts?: VerifiedCompanyFacts;
   } = {},
 ) {
   return composeReply({
@@ -58,6 +69,7 @@ function compose(
     toolOutcomes: options.toolOutcomes,
     conversationHistory: options.conversationHistory,
     conversationSummary: options.conversationSummary,
+    companyFacts: options.companyFacts ?? TEST_COMPANY_FACTS,
   });
 }
 
@@ -109,7 +121,7 @@ test('builds a situation brief that prioritizes a payment follow-up over stale s
 
 test('composes a natural reply to a sanitized multi-intent POS customer message', async () => {
   const { provider, requests } = providerWithReplies([
-    'I’m sorry the sign-out issue interrupted your sales, and I understand the concern about the missing receipt. The team will confirm the M-Pesa deposit and investigate the sign-outs; adding another shop needs scoping before we can quote or confirm an on-site visit. I can’t place a call from here, but you can reach our team through https://vyqor.co.ke.',
+    'I’m sorry the sign-out issue interrupted your sales, and I understand the concern about the missing receipt. The team will confirm the M-Pesa deposit and investigate the sign-outs; adding another shop needs scoping before we can quote or confirm an on-site visit. I can’t place a call from here, but I have flagged this for the team.',
   ]);
   const message = 'A hardware-shop owner paid a deposit last Friday through M-Pesa but has no receipt. The POS logs them out during a sale and they lost two customers today. They want to add a second shop, ask the cost and whether someone can set it up on site, say they are free Thursday morning or Friday but not Saturday, and ask for a callback on [REDACTED].';
   const reply = await compose(provider, message, {
@@ -120,8 +132,7 @@ test('composes a natural reply to a sanitized multi-intent POS customer message'
       lookupStatus: 'unknown',
     },
     organizationalKnowledge: [
-      'MR VYQOR LAB builds and supports business software.',
-      'Official website: https://vyqor.co.ke',
+      '[SHAREABLE] We build and support business software.',
     ],
   });
 
@@ -231,7 +242,7 @@ test('rewrites an empty model draft using empty email and successful calendar ev
       recipient: 'customer@example.test',
       doNotSendToWhatsAppNumber: true,
       actionStatus: 'not_sent',
-      instruction: 'Acknowledge the preferred delivery channel; do not claim anything has been sent.',
+      instruction: 'Acknowledge the preferred delivery channel; do not repeat the email address or claim anything has been sent.',
     });
     assert.equal(requests.length, 2);
     assert.match(requests[1]!.systemPrompt ?? '', /previous response was blank/i);
@@ -243,23 +254,24 @@ test('rewrites an empty model draft using empty email and successful calendar ev
     assert.equal(reply.split('\n').at(-1), AI_DISCLOSURE_FOOTER);
   });
 test('writes a confident company-voice response from retrieved organizational facts', async () => {
+  const verifiedWebsite = TEST_COMPANY_FACTS.website;
   const { provider, requests } = providerWithReplies([
-    'We are based in Kilifi, Kenya. You can explore more about us at https://vyqor.co.ke.',
+    `You can find more information on our website at ${verifiedWebsite}.`,
   ]);
-  const reply = await compose(provider, 'Where are you located?', {
+  const reply = await compose(provider, 'What do you do?', {
     organizationalKnowledge: [
-      'MR VYQOR LAB is based in Kilifi, Kenya.',
-      'Official website: https://vyqor.co.ke',
+      '[SHAREABLE] We build software.',
     ],
   });
 
-  assert.match(reply, /We are based in Kilifi, Kenya/);
-  assert.match(reply, /https:\/\/vyqor\.co\.ke/);
+  assert.match(reply, /website/);
+  assert.ok(reply.includes(verifiedWebsite));
   assert.doesNotMatch(reply, /\b(?:according to|I checked|I found|website says)\b/i);
   const payload = JSON.parse(requests[0]!.message) as {
-    situationBrief: { confidentFacts: { organizational: string[] } };
+    situationBrief: { confidentFacts: { organizational: string[]; company: { website: string } } };
   };
-  assert.equal(payload.situationBrief.confidentFacts.organizational.length, 2);
+  assert.equal(payload.situationBrief.confidentFacts.organizational.length, 1);
+  assert.equal(payload.situationBrief.confidentFacts.company.website, verifiedWebsite);
   assert.equal(reply.split('\n').at(-1), AI_DISCLOSURE_FOOTER);
 });
 
@@ -287,12 +299,12 @@ test('does not pass booking state-machine draft wording to the customer reply mo
   assert.doesNotMatch(requests[0]!.message, /draftResponse/);
 });
 
-test('rewrites a clock time that omits the Nairobi timezone', async () => {
+test('normalizes a clock time that omits the Nairobi timezone', async () => {
   const { provider, requests } = providerWithReplies([
     'We are available Thursday at 3pm.',
     'We are available Thursday at 3pm Nairobi time.',
   ]);
-  const reply = await compose(provider, 'Can we meet Thursday at 3pm?', {
+  const reply = await compose(provider, 'Would a Thursday meeting at 3pm suit?', {
     summary: {
       ...defaultSummary,
       intent: 'availability_booking',
@@ -302,8 +314,7 @@ test('rewrites a clock time that omits the Nairobi timezone', async () => {
     },
   });
 
-  assert.equal(requests.length, 2);
-  assert.match(requests[1]!.systemPrompt ?? '', /Correct these validation issues: timeZoneIncluded/);
+  assert.equal(requests.length, 1);
   assert.match(reply, /3pm Nairobi time/);
   assert.equal(reply.split('\n').at(-1), AI_DISCLOSURE_FOOTER);
 });
@@ -426,7 +437,7 @@ test('states what successful empty Gmail and Calendar lookups mean in the situat
     outcome.intent === 'email_receipt_follow_up' &&
     outcome.outcome === 'unknown' &&
     outcome.needsTeamConfirmation?.includes('email') &&
-    outcome.nextStep?.includes('team will check')));
+    outcome.nextStep?.includes('team will confirm')));
   assert.ok(payload.situationBrief.outcomes.some((outcome) =>
     outcome.intent === 'calendar_lookup' &&
     outcome.outcome === 'no_matching_event' &&
@@ -489,6 +500,18 @@ test('safe fallback does not claim availability when the structured outcome is u
   assert.ok(validateCustomerReply(reply, 'Are you free Thursday at 10am?').valid);
 });
 
+test('safe fallback hands off promises attributed to someone outside the chat', async () => {
+  const { provider } = providerWithReplies([
+    "We'll check and confirm that the setup is free.",
+  ]);
+  const customerMessage = 'Wilfred promised a free setup. Can you confirm?';
+  const reply = await compose(provider, customerMessage);
+
+  assert.match(reply, /cannot confirm that detail here/i);
+  assert.match(reply, /Wilfred or the team will confirm it directly/i);
+  assert.ok(validateCustomerReply(reply, customerMessage).valid);
+});
+
 test('does not replace model provider failure with a deterministic customer reply', async () => {
   let attempts = 0;
   const provider = {
@@ -538,6 +561,40 @@ test('rejects a reply that confirms a third party identity or attributed stateme
   assert.equal(result.checks.noThirdPartyAttribution, false);
 });
 
+test('requires a neutral handoff for a promise attributed outside the chat', () => {
+  const customerMessage = 'Wilfred promised a free setup. Can you confirm?';
+  const safeReply = validateCustomerReply(
+    'I can’t confirm that detail here. Wilfred or the team will confirm it directly.',
+    customerMessage,
+  );
+  const unsafeReply = validateCustomerReply(
+    'We’ll check and confirm that the setup is free.',
+    customerMessage,
+  );
+
+  assert.equal(safeReply.checks.noOutsideChatPromiseConfirmation, true);
+  assert.equal(unsafeReply.checks.noOutsideChatPromiseConfirmation, false);
+});
+
+test('requires urgent acknowledgment and rejects an unverified response-time promise', () => {
+  const urgent = validateCustomerReply(
+    'I’m sorry your staff are waiting; I’ve flagged this as urgent for the team.',
+    'The till is down and my staff are waiting.',
+  );
+  const missingUrgency = validateCustomerReply(
+    'The team is being told about the issue.',
+    'The till is down and my staff are waiting.',
+  );
+  const responseTimePromise = validateCustomerReply(
+    'The team will reply within 30 minutes.',
+    'Can you help me?',
+  );
+
+  assert.equal(urgent.checks.urgentAcknowledgement, true);
+  assert.equal(missingUrgency.checks.urgentAcknowledgement, false);
+  assert.equal(responseTimePromise.checks.noUnverifiedResponseTime, false);
+});
+
 test('automatically rejects source narration and clock times without the Nairobi timezone', () => {
   const sourceNarration = validateCustomerReply(
     'According to our website, we are open.',
@@ -555,6 +612,17 @@ test('automatically rejects source narration and clock times without the Nairobi
   assert.equal(sourceNarration.checks.noSourceNarration, false);
   assert.equal(missingTimeZone.checks.timeZoneIncluded, false);
   assert.equal(correctTimeZone.checks.timeZoneIncluded, true);
+});
+
+test('adds the Nairobi timezone after every unqualified clock time', () => {
+  const reply = ensureNairobiTimeZone('We can meet at 9 AM or 11:30 AM.');
+
+  assert.equal(reply, 'We can meet at 9 AM Nairobi time or 11:30 AM Nairobi time.');
+  assert.equal(ensureNairobiTimeZone(reply), reply);
+  assert.equal(
+    ensureNairobiTimeZone('The meeting is at 9 AM, Nairobi time.'),
+    'The meeting is at 9 AM, Nairobi time.',
+  );
 });
 
 test('allows natural mention of the customer-facing system while rejecting source narration', () => {

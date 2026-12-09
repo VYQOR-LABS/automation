@@ -7,6 +7,12 @@ import type {
   ConversationBookingState,
   ConversationMessage,
 } from '../../conversation/types.js';
+import type { BusinessKnowledgeServiceContract } from '../../organization/business-knowledge.service.js';
+import type {
+  CompanyFactsServiceContract,
+} from '../../organization/company-facts.service.js';
+import type { VerifiedCompanyFacts } from '../../organization/company-facts.js';
+import type { UrgentConversationServiceContract } from '../../observability/urgent-conversation.service.js';
 
 export type OrchestratorRequest = {
   userId: string;
@@ -32,6 +38,12 @@ export type OrchestratorDependencies = {
     sendTextMessage(to: string, text: string, conversationKey?: string): Promise<unknown>;
   };
   executionTrace?: ExecutionTraceService;
+  businessKnowledgeService?: Pick<
+    BusinessKnowledgeServiceContract,
+    'getContent' | 'recordGap'
+  >;
+  companyFactsService?: CompanyFactsServiceContract;
+  urgentConversationService?: UrgentConversationServiceContract;
 };
 
 export type OrchestratorTimings = {
@@ -56,6 +68,7 @@ export type OrchestratorState = {
   context: string[];
   organizationalKnowledge: string[];
   isProjectEnquiry: boolean;
+  companyFacts: VerifiedCompanyFacts;
 };
 
 export type ProviderToolResult = NonNullable<AiProviderInput['toolResults']>[number];
