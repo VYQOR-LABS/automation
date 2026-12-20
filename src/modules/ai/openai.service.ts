@@ -22,9 +22,9 @@ export class OpenAIService implements AiProvider {
   private readonly client: OpenAI | null;
   private readonly responseCache = new Map<
     string,
-    { content: string; expiresAt: number }
+    { content: string; finishReason: string; expiresAt: number }
   >();
-  private readonly inFlightRequests = new Map<string, Promise<string>>();
+  private readonly inFlightRequests = new Map<string, Promise<{ content: string; finishReason: string }>>();
 
   constructor(private readonly settings: AiProviderSettings = config) {
     this.client = settings.openAiApiKey
@@ -70,6 +70,7 @@ export class OpenAIService implements AiProvider {
         provider: 'openai',
         model: this.settings.openAiModel,
         content: cached.content,
+        finishReason: cached.finishReason,
       };
     }
 
@@ -89,10 +90,12 @@ export class OpenAIService implements AiProvider {
     }
 
     try {
+      const response = await responsePromise;
       return {
         provider: 'openai',
         model: this.settings.openAiModel,
-        content: await responsePromise,
+        content: response.content,
+        finishReason: response.finishReason,
       };
     } finally {
       if (this.inFlightRequests.get(cacheKey) === responsePromise) {
@@ -121,14 +124,16 @@ export class OpenAIService implements AiProvider {
         input: modelInput,
       });
       const raw = response.output_text;
+      const finishReason = response.incomplete_details?.reason ?? response.status ?? 'unknown';
       await safeInput.trace?.({
         stage: 'model_output',
         model: this.settings.openAiModel,
         output: raw,
         durationMs: Date.now() - startedAt,
+        metadata: { finishReason },
       });
-      logger.info({ flowId: input.flowId, provider: 'openai', model: this.settings.openAiModel, durationMs: Date.now() - startedAt, responseLength: raw.length }, 'OpenAI planning response completed');
-      return { provider: 'openai', model: this.settings.openAiModel, raw, decision: parsePlanningJson(raw) };
+      logger.info({ flowId: input.flowId, provider: 'openai', model: this.settings.openAiModel, durationMs: Date.now() - startedAt, responseLength: raw.length, finishReason }, 'OpenAI planning response completed');
+      return { provider: 'openai', model: this.settings.openAiModel, raw, decision: parsePlanningJson(raw), finishReason };
     } catch (error) {
       logger.error({ flowId: input.flowId, provider: 'openai', model: this.settings.openAiModel, durationMs: Date.now() - startedAt, errorName: error instanceof Error ? error.name : 'UnknownError' }, 'OpenAI planning request failed');
       throw error;
@@ -140,7 +145,7 @@ export class OpenAIService implements AiProvider {
     input: AiProviderInput,
     contextLines: string[],
     cacheKey: string,
-  ) {
+  ): Promise<{ content: string; finishReason: string }> {
     const requestStartedAt = Date.now();
     const toolResults = input.toolResults?.length
       ? input.toolResults
@@ -239,15 +244,18 @@ export class OpenAIService implements AiProvider {
     }
 
     const content = response.output_text;
+    const finishReason = response.incomplete_details?.reason ?? response.status ?? 'unknown';
     await input.trace?.({
       stage: 'model_output',
       model: this.settings.openAiModel,
       output: content,
       durationMs: Date.now() - requestStartedAt,
+      metadata: { finishReason },
     });
     if (content) {
       this.responseCache.set(cacheKey, {
         content,
+        finishReason,
         expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS,
       });
 
@@ -265,9 +273,10 @@ export class OpenAIService implements AiProvider {
         provider: 'openai',
         model: this.settings.openAiModel,
         durationMs: Date.now() - requestStartedAt,
+        finishReason,
       },
       'OpenAI response completed',
     );
-    return content?.trim() ?? '';
+    return { content: content?.trim() ?? '', finishReason };
   }
 }

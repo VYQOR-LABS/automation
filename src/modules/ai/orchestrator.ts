@@ -5,7 +5,10 @@ import { IntelligenceService } from '../intelligence/intelligence.service.js';
 import { createUserReference } from '../observability/execution-trace.service.js';
 import { executePlannedTools } from './orchestrator/tool-execution.js';
 import { generateSynthesis } from './orchestrator/response.js';
-import { appendAiDisclosureFooter } from '../whatsapp/compose-reply.js';
+import {
+  appendAiDisclosureFooter,
+  CustomerReplyValidationError,
+} from '../whatsapp/compose-reply.js';
 import { planRequest } from './orchestrator/planning.js';
 import type {
   OrchestratorDependencies,
@@ -24,8 +27,18 @@ import {
   hasNonSchedulingCustomerIntent,
 } from '../intelligence/intelligence.service.js';
 import { isUrgentCustomerMessage } from './customer-response-rules.js';
+import {
+  resolveCalendarDateExpressions,
+  resolveCustomerCalendarWindow,
+} from '../google/calendar/time-range.js';
+import { extractDurationMinutes } from './booking-fields.js';
 
 export type { OrchestratorRequest } from './orchestrator/types.js';
+
+function formatClockForPreference(time: string) {
+  const [hour, minute] = time.split(':').map(Number);
+  return `${hour! % 12 || 12}${minute ? `:${String(minute).padStart(2, '0')}` : ''}${hour! < 12 ? 'am' : 'pm'}`;
+}
 
 export class AiOrchestrator {
   private readonly intelligence = new IntelligenceService();
@@ -94,6 +107,9 @@ export class AiOrchestrator {
       });
       return result;
     } catch (error) {
+      if (error instanceof CustomerReplyValidationError) {
+        error.executionId = executionId;
+      }
       const errorCode = error !== null && typeof error === 'object' &&
         'code' in error && typeof error.code === 'string'
         ? error.code
@@ -309,16 +325,106 @@ export class AiOrchestrator {
       responseSource = 'policy';
       fallbackReason = 'claimed_meeting_slot_requires_calendar_lookup';
     }
+    const dateResolution = resolveCalendarDateExpressions(
+      request.message,
+      config.appTimeZone,
+    );
+    const customerWindow = resolveCustomerCalendarWindow(request.message);
+    const hasSchedulingLanguage =
+      /\b(?:available|availability|free|meet|meeting|demo|appointment|book|schedule|come|visit|attend|join|slot|call|talk)\b/i
+        .test(request.message);
+    const pendingTimeProposal =
+      /\b(?:at|around|about|by)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b(?:[01]\d|2[0-3]):[0-5]\d\b/i
+        .test(request.message) &&
+      hasSchedulingLanguage;
+    const hasRequestedSlot = hasSchedulingLanguage &&
+      (dateResolution.dates.some(({ date }) => date !== null) ||
+        dateResolution.times.length > 0) ||
+      this.intelligence.understand(request.message).customerIntents
+        .includes('availability_question') && hasSchedulingLanguage ||
+      pendingTimeProposal;
+    if (hasRequestedSlot) {
+      const specificSlot = dateResolution.dates.some(({ date }) => date !== null) ||
+        dateResolution.times.some(({ time }) => time !== null);
+      const requiredCalendarTool = specificSlot && !customerWindow
+        ? 'calendar_lookup'
+        : 'calendar_scheduling_lookup';
+      if (!toolList.some(({ name }) => name === requiredCalendarTool)) {
+        logger.error({
+          flowId,
+          executionId,
+          requiredCalendarTool,
+          dateResolution,
+        }, 'ai.calendar.required_lookup_not_registered');
+        throw new Error(`Required ${requiredCalendarTool} tool is not registered.`);
+      }
+      const currentTools = planningDecision.tools ?? (
+        planningDecision.tool
+          ? [{
+              name: planningDecision.tool,
+              arguments: planningDecision.parameters ?? {},
+              priority: 1,
+            }]
+          : []
+      );
+      const retainedTools = currentTools.filter(({ name }) =>
+        name !== 'calendar_lookup' && name !== 'calendar_scheduling_lookup');
+      const requiredTool = {
+        name: requiredCalendarTool,
+        arguments: requiredCalendarTool === 'calendar_scheduling_lookup'
+          ? customerWindow
+            ? {
+                date: customerWindow.nairobiDate,
+                timeZone: config.appTimeZone,
+                ...(extractDurationMinutes(request.message)
+                  ? { durationMinutes: extractDurationMinutes(request.message) }
+                  : {}),
+                preferenceText: `${new Intl.DateTimeFormat('en', {
+                  weekday: 'long',
+                  timeZone: 'UTC',
+                }).format(new Date(`${customerWindow.nairobiDate}T12:00:00.000Z`))} between ${formatClockForPreference(customerWindow.nairobiStartTime)} and ${formatClockForPreference(customerWindow.nairobiEndTime)}`,
+                customerTimeZone: customerWindow.timeZone,
+                customerTimeZoneLabel: customerWindow.timeZoneLabel,
+                customerDate: customerWindow.date,
+                customerStartTime: customerWindow.startTime,
+                customerEndTime: customerWindow.endTime,
+                nairobiStartTime: customerWindow.nairobiStartTime,
+                nairobiEndTime: customerWindow.nairobiEndTime,
+              }
+            : { preferenceText: request.message }
+          : {},
+        priority: 1,
+      };
+      const forcedTools = [requiredTool, ...retainedTools];
+      planningDecision = {
+        action: forcedTools.length > 1 ? 'execute_multiple_tools' : 'execute_tool',
+        tools: forcedTools,
+        ...(forcedTools.length === 1
+          ? { tool: requiredCalendarTool, parameters: {} }
+          : {}),
+        confidence: planningDecision.confidence,
+        reason: 'A requested meeting slot must be checked before writing the customer reply.',
+      };
+      plannedToolNames = forcedTools.map(({ name }) => name);
+      responseSource = 'policy';
+      fallbackReason = 'requested_slot_requires_calendar_lookup';
+      await this.deps.executionTrace?.record(executionId, {
+        stage: 'requested_slot_calendar_policy',
+        status: 'completed',
+        input: { requestedSlot: true, dateResolution },
+        output: { requiredCalendarTool, plannedToolNames },
+      });
+    }
     const selectedUnrequestedCalendarLookup = plannedToolNames.some((name) =>
       ['calendar_lookup', 'calendar_scheduling_lookup'].includes(name));
-    const explicitlyOrganizationalMultiPartRequest = /\b(?:POS|point of sale|project|development process|cost|pricing|timeline|support|maintenance|phased|phases)\b/i.test(request.message);
+    const explicitlyOrganizationalMultiPartRequest = /\b(?:POS|point of sale|project|development process|cost|pricing|timeline|support|maintenance|phased|phases|reseller|channel partner|partnership|distributor|commission|exclusiv\w*|affiliate|api|agreement)\b/i.test(request.message);
     const organizationalEnquiryNeedsAnAnswer = businessKnowledge.isOrganizationalEnquiry &&
       !this.intelligence.understand(request.message).projectStatusRequest &&
       (!isExplicitCalendarRequest(request.message) || explicitlyOrganizationalMultiPartRequest);
     if (
       organizationalEnquiryNeedsAnAnswer &&
       (planningDecision.action === 'request_clarification' ||
-        selectedUnrequestedCalendarLookup && !claimedSpecificSlot)
+        selectedUnrequestedCalendarLookup && !claimedSpecificSlot && !hasRequestedSlot)
     ) {
       const previousAction = planningDecision.action;
       planningDecision = {
@@ -471,10 +577,31 @@ export class AiOrchestrator {
       executionTrace: this.deps.executionTrace,
     });
     if (!execution.valid) {
+      if (hasRequestedSlot) {
+        logger.error({
+          flowId,
+          executionId,
+          reason: execution.reason,
+        }, 'ai.calendar.requested_slot_lookup_missing');
+        throw new Error('The requested meeting slot could not be checked before writing a reply.');
+      }
       return generateSynthesis(this.deps, state);
     }
 
     const { providerToolResults, rawToolResults, pendingApproval } = execution;
+    if (
+      hasRequestedSlot &&
+      !providerToolResults.some(({ tool }) =>
+        tool === 'calendar_lookup' || tool === 'calendar_scheduling_lookup')
+    ) {
+      logger.error({
+        flowId,
+        executionId,
+        plannedToolNames,
+        returnedToolNames: providerToolResults.map(({ tool }) => tool),
+      }, 'ai.calendar.requested_slot_lookup_missing');
+      throw new Error('The requested meeting slot could not be checked before writing a reply.');
+    }
     if (pendingApproval && selectedTools.length === 1) {
       return generateSynthesis(this.deps, state, {
         toolResults: providerToolResults,

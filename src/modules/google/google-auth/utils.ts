@@ -45,8 +45,12 @@ export function googleErrorMetadata(error: unknown) {
   }
   const properties = error as {
     code?: unknown;
-    response?: { status?: unknown } | null;
+    response?: {
+      status?: unknown;
+      data?: { error?: unknown } | null;
+    } | null;
   };
+  const oauthErrorCode = properties.response?.data?.error;
   return {
     errorType: error instanceof Error ? error.name : 'UnknownError',
     ...(typeof properties.response?.status === 'number'
@@ -54,6 +58,9 @@ export function googleErrorMetadata(error: unknown) {
       : {}),
     ...(typeof properties.code === 'string'
       ? { errorCode: properties.code }
+      : {}),
+    ...(typeof oauthErrorCode === 'string' && /^[a-z0-9_-]{1,64}$/i.test(oauthErrorCode)
+      ? { oauthErrorCode }
       : {}),
   };
 }

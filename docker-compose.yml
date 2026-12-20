@@ -2,7 +2,7 @@ name: vicoai
 
 services:
   app:
-    image: vicoai:local
+    image: wilfredcrypto/vicoai:latest
     build:
       context: .
       target: runtime
@@ -19,7 +19,7 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway
     ports:
-      - "${DOCKER_BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
+      - "${DOCKER_BIND_ADDRESS:-127.0.0.1}:3011:3000"
     depends_on:
       db:
         condition: service_healthy
@@ -41,7 +41,7 @@ services:
       retries: 3
 
   migrate:
-    image: vicoai-migrate:local
+    image: wilfredcrypto/vicoai-migrate:latest
     build:
       context: .
       target: migrate

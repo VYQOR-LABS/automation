@@ -11,6 +11,10 @@ import { MemoryService } from '../src/modules/memory/memory.service.js';
 import { createContextualAnalysis, createContextualFallback } from '../src/modules/ai/orchestrator/contextual-analysis.js';
 import { interpretGmailMessage } from '../src/modules/google/gmail-result-interpreter.js';
 import { getSchedulingPeriodDateBounds } from '../src/modules/google/calendar/scheduling.js';
+import {
+  ExecutionTraceService,
+  type ExecutionStageEvent,
+} from '../src/modules/observability/execution-trace.service.js';
 
 const availabilityTestNow = new Date('2026-12-07T06:00:00.000Z');
 const nextWeekBounds = getSchedulingPeriodDateBounds(
@@ -445,18 +449,30 @@ test('uses a validated AI synthesis when all customer-composer attempts are empt
 });
 
 test('reports successful empty calendar results without asking the model to infer access state', async () => {
+  const trace = new ExecutionTraceService();
+  const traceEvents: ExecutionStageEvent[] = [];
+  trace.record = async (_executionId, event) => {
+    traceEvents.push(event);
+  };
+  trace.update = async () => undefined;
+  trace.getLatestEvent = async () => undefined;
   const toolRegistry = new ToolRegistry();
   toolRegistry.register({
     name: 'calendar_lookup',
     description: 'Look up calendar events.',
     risk: 'low',
-    execute: async () => ({ events: [] }),
+    execute: async () => ({
+      success: true,
+      tool: 'calendar_lookup',
+      data: {},
+    }),
   });
   let synthesisCalled = false;
   const orchestrator = new AiOrchestrator({
     memoryService: new MemoryService(),
     toolRegistry,
     approvalService: new ApprovalService(true),
+    executionTrace: trace,
     aiProvider: {
       planRequest: plannedTool('calendar_lookup'),
       async generateReply() {
@@ -469,10 +485,22 @@ test('reports successful empty calendar results without asking the model to infe
   const result = await orchestrator.process({
     userId: 'user-1',
     message: 'What is on my calendar?',
+    executionId: 'empty-calendar-result',
+    executionTraceStarted: true,
   });
 
   assert.equal(synthesisCalled, true);
   assert.match(result.response, /couldn't find any calendar events/i);
+  const calendarDiagnostic = traceEvents.find(({ stage }) =>
+    stage === 'calendar_availability_analysis');
+  assert.ok(calendarDiagnostic);
+  assert.deepEqual(calendarDiagnostic?.output, {
+    tool: 'calendar_lookup',
+    status: 'success',
+    eventsReturned: 0,
+    overlappingEventCount: 0,
+    finalState: 'NOT_FOUND',
+  });
 });
 
 test('returns a grounded calendar summary if synthesis fails after a successful lookup', async () => {
@@ -1463,6 +1491,94 @@ test('empty calendar lookup gives a definite free answer with the resolved weekd
     assert.equal(summary.isFree, true);
     assert.match(summary.requestedTime ?? '', /Tuesday,? 15 December/);
   }
+});
+
+test('successful empty calendar body settles tomorrow noon as free', () => {
+  const summary = createComposeReplySummary(
+    'Is Wilfred free tomorrow at noon?',
+    [{
+      tool: 'calendar_lookup',
+      success: true,
+      data: {
+        query: {
+          period: 'tomorrow',
+          timeZone: 'Africa/Nairobi',
+        },
+      },
+    }],
+    undefined,
+    new Date('2026-12-11T06:00:00.000Z'),
+  );
+
+  assert.equal(summary.calendarState, 'FREE');
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.lookupStatus, 'completed');
+  assert.match(summary.requestedTime ?? '', /Saturday, 12 December 2026 at 12 PM Nairobi time/);
+});
+
+test('only events overlapping the requested time and buffer make the interval busy', () => {
+  const message = 'Is Wilfred free tomorrow at noon?';
+  const now = new Date('2026-12-09T06:00:00.000Z');
+  const query = {
+    period: 'tomorrow',
+    timeZone: 'Africa/Nairobi',
+  };
+  const overlapping = createComposeReplySummary(message, [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query,
+      events: [{
+        summary: 'Private client review',
+        start: '2026-12-10T12:20:00+03:00',
+        end: '2026-12-10T12:50:00+03:00',
+      }],
+    },
+  }], undefined, now);
+  const otherHour = createComposeReplySummary(message, [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query,
+      events: [{
+        summary: 'Private client review',
+        start: '2026-12-10T09:00:00+03:00',
+        end: '2026-12-10T10:00:00+03:00',
+      }],
+    },
+  }], undefined, now);
+
+  assert.equal(overlapping.calendarState, 'BUSY');
+  assert.equal(overlapping.isFree, false);
+  assert.deepEqual(overlapping.privateCalendarEventDetails, ['Private client review']);
+  assert.ok(overlapping.suggestedTimes?.length);
+  assert.doesNotMatch(overlapping.suggestedTimes?.join(' ') ?? '', /Private client review/i);
+  assert.equal(otherHour.calendarState, 'FREE');
+  assert.equal(otherHour.isFree, true);
+});
+
+test('a successful named search with no matching events is NOT_FOUND, not UNKNOWN', () => {
+  const summary = createComposeReplySummary('When is the SafariMan demo?', [{
+    tool: 'calendar_lookup',
+    success: true,
+    data: {
+      query: {
+        q: 'SafariMan demo',
+        period: 'upcoming',
+        timeZone: 'Africa/Nairobi',
+      },
+      events: [],
+      search: {
+        state: 'NOT_FOUND',
+        broaderRetryUsed: true,
+        broaderSearchEventCount: 0,
+        matchingEventCount: 0,
+      },
+    },
+  }], undefined, availabilityTestNow);
+
+  assert.equal(summary.calendarState, 'NOT_FOUND');
+  assert.equal(summary.lookupStatus, 'completed');
 });
 
 test('empty calendar lookup gives a definite free answer for a requested week window', () => {

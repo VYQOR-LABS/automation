@@ -22,6 +22,10 @@
       main { min-width: 0; }
       header { min-height: 62px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 26px; border-bottom: 1px solid #292d34; }
       header h1 { margin: 0; font-size: 14px; font-weight: 600; }
+      .header-status { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
+      .knowledge-warning { display: flex; align-items: center; gap: 9px; border: 1px solid #80613d; border-radius: 5px; background: #251e14; padding: 6px 9px; color: #f0ca83; font-size: 11px; }
+      .knowledge-warning button { border: 0; padding: 0; color: #f6dda9; background: transparent; text-decoration: underline; font-size: inherit; white-space: nowrap; }
+      .knowledge-warning.error { border-color: #784b3d; color: #ff9a9a; }
       .connection { display: flex; gap: 9px; align-items: center; min-width: 0; color: #a7afbb; font-size: 12px; }
       #api-status { max-width: min(60vw, 420px); overflow-wrap: anywhere; text-align: right; }
       .dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #6a737f; }
@@ -83,6 +87,7 @@
         nav button { padding: 8px; font-size: 12px; }
         .side-meta { display: none; }
         header { padding: 0 16px; }
+        .header-status { gap: 8px; }
         .workspace { padding: 16px; }
         .held-alert { margin: 12px 16px 0; }
         .urgent-alert { margin: 12px 16px 0; }
@@ -92,6 +97,7 @@
       }
       @media (max-width: 560px) {
         header { align-items: flex-start; flex-direction: column; padding: 10px 12px; }
+        .header-status { width: 100%; align-items: flex-start; flex-direction: column; }
         .connection { width: 100%; }
         #api-status { max-width: calc(100vw - 40px); text-align: left; }
         .workspace { padding: 12px; }
@@ -132,7 +138,16 @@
         <div class="side-meta">Internal engineering console<br><span id="environment-label">Environment —</span></div>
       </aside>
       <main>
-        <header><h1 id="page-title">Playground</h1><div class="connection"><span id="api-dot" class="dot"></span><span id="api-status">Checking API</span></div></header>
+        <header>
+          <h1 id="page-title">Playground</h1>
+          <div class="header-status">
+            <div id="knowledge-warning" class="knowledge-warning hidden" role="alert">
+              <span id="knowledge-warning-message">What we offer has no approved service entries.</span>
+              <button id="knowledge-warning-action" type="button">Add approved services</button>
+            </div>
+            <div class="connection"><span id="api-dot" class="dot"></span><span id="api-status">Checking API</span></div>
+          </div>
+        </header>
         <section id="held-alert" class="panel stack held-alert hidden" role="alert">
           <div class="title-row"><h2>Messages held for human reply</h2><span id="held-count" class="badge failed">0 waiting</span></div>
           <div id="held-messages" class="event-list"></div>

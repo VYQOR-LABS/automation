@@ -254,6 +254,14 @@ function createRegistry(options: {
         preferenceText: { type: 'string' },
         preferredTime: { type: 'string' },
         dayPart: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
+        date: { type: 'string' },
+        customerTimeZone: { type: 'string' },
+        customerTimeZoneLabel: { type: 'string' },
+        customerDate: { type: 'string' },
+        customerStartTime: { type: 'string' },
+        customerEndTime: { type: 'string' },
+        nairobiStartTime: { type: 'string' },
+        nairobiEndTime: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -266,6 +274,14 @@ function createRegistry(options: {
         preferenceText: z.string().max(500).optional(),
         preferredTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
         dayPart: z.enum(['morning', 'afternoon', 'evening']).optional(),
+        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        customerTimeZone: z.string().optional(),
+        customerTimeZoneLabel: z.string().optional(),
+        customerDate: z.string().optional(),
+        customerStartTime: z.string().optional(),
+        customerEndTime: z.string().optional(),
+        nairobiStartTime: z.string().optional(),
+        nairobiEndTime: z.string().optional(),
       }).strict().parse(input);
     },
     async execute(input) {
@@ -283,6 +299,19 @@ function createRegistry(options: {
           query: {
             timeZone: 'Africa/Nairobi',
             availabilityPeriod: period,
+            ...(typeof input.date === 'string' ? { date: input.date } : {}),
+            ...(typeof input.preferenceText === 'string' ? { preferenceText: input.preferenceText } : {}),
+            ...(typeof input.customerTimeZone === 'string' ? {
+              customerWindow: {
+                timeZone: input.customerTimeZone,
+                timeZoneLabel: input.customerTimeZoneLabel,
+                date: input.customerDate,
+                startTime: input.customerStartTime,
+                endTime: input.customerEndTime,
+                nairobiStartTime: input.nairobiStartTime,
+                nairobiEndTime: input.nairobiEndTime,
+              },
+            } : {}),
             ...(requestedDuration ? { durationMinutes: requestedDuration } : {}),
           },
           retrieval: {
@@ -496,7 +525,7 @@ test('availability request keeps Calendar and rejects an unrequested Gmail looku
   ).process({ userId: 'user-1', message: 'Are you free Thursday at 3?' });
 
   assert.deepEqual(calls, ['planner', 'calendar', 'synthesis']);
-  assert.match(result.response, /Thursday at 3 is available/);
+  assert.match(result.response, /Thursday at 3(?: Nairobi time)? is available/);
 });
 
 test('a recipient email address does not trigger a Gmail search', async () => {
@@ -535,6 +564,46 @@ test('a recipient email address does not trigger a Gmail search', async () => {
 
   assert.deepEqual(calls, ['planner', 'synthesis']);
   assert.match(result.response, /send it to that email address/);
+});
+
+test('a requested meeting slot forces a calendar lookup when the planner answers directly', async () => {
+  const calls: string[] = [];
+  const calendarInputs: Array<Record<string, unknown>> = [];
+  const provider: AiProvider = {
+    async planRequest() {
+      calls.push('planner');
+      const decision: AiPlanningDecision = { action: 'respond_directly' };
+      return {
+        provider: 'planner-test',
+        model: 'planner-test',
+        raw: JSON.stringify(decision),
+        decision,
+      };
+    },
+    async generateReply() {
+      calls.push('synthesis');
+      return {
+        provider: 'planner-test',
+        model: 'synthesis-test',
+        content: "I couldn't find any calendar events for the requested period.",
+      };
+    },
+  };
+  const result = await createOrchestrator(
+    provider,
+    createRegistry({
+      calls,
+      calendarResult: 'empty',
+      calendarInputs,
+    }),
+  ).process({
+    userId: 'user-1',
+    message: 'Can we book a demo tomorrow at 10am?',
+  });
+
+  assert.ok(calls.includes('calendar'));
+  assert.match(String(calendarInputs[0]?.startDate), /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(result.response);
 });
 
 test('project status checks Gmail and Calendar and uses the specified empty-results reply', async () => {

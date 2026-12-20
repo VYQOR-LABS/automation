@@ -147,12 +147,32 @@ function showConnected(config: DashboardConfig) {
   providerStatus.title = `Configured AI provider: ${config.provider}; model: ${config.model}`;
   providerStatus.setAttribute('aria-label', providerStatus.title);
   renderView(activeView);
+  void refreshKnowledgeWarning();
   void refreshHeldMessages();
   if (heldMessagePoll) clearInterval(heldMessagePoll);
   heldMessagePoll = setInterval(() => void refreshHeldMessages(), 60_000);
   void refreshUrgentConversations();
   if (urgentConversationPoll) clearInterval(urgentConversationPoll);
   urgentConversationPoll = setInterval(() => void refreshUrgentConversations(), 30_000);
+}
+
+async function refreshKnowledgeWarning() {
+  const warning = document.getElementById('knowledge-warning');
+  const message = document.getElementById('knowledge-warning-message');
+  if (!warning || !message || !token) return;
+
+  try {
+    const status = await api<{ whatWeOfferEmpty: boolean }>('/api/dashboard/knowledge-base');
+    warning.classList.toggle('hidden', !status.whatWeOfferEmpty);
+    warning.classList.remove('error');
+    message.textContent = 'What we offer has no approved service entries.';
+  } catch (error) {
+    warning.classList.remove('hidden');
+    warning.classList.add('error');
+    message.textContent = `Could not check What we offer: ${
+      error instanceof Error ? error.message : 'Dashboard request failed.'
+    }`;
+  }
 }
 
 async function refreshUrgentConversations() {
@@ -295,6 +315,10 @@ document.querySelectorAll<HTMLButtonElement>('nav [data-view]').forEach((button)
   });
 });
 
+byId<HTMLButtonElement>('knowledge-warning-action').addEventListener('click', () => {
+  document.querySelector<HTMLButtonElement>('nav [data-view="knowledge"]')?.click();
+});
+
 async function renderView(view: string) {
   workspace.replaceChildren();
   byId<HTMLHeadingElement>('page-title').textContent = view === 'inspector'
@@ -401,21 +425,37 @@ async function renderKnowledge() {
   knowledgePanel.append(element('h2', 'Verified business knowledge'));
   knowledgePanel.append(element(
     'p',
-    'Only facts marked SHAREABLE may be stated to customers. INTERNAL facts are never disclosed; NEEDS TEAM facts require confirmation. Keep payment details and client names INTERNAL or NEEDS TEAM unless you explicitly approve them for sharing.',
+    'The mandatory What we offer section starts with a one-line business summary and services overview. Each product or service needs a two- or three-sentence description, who it is for, what it helps with, and how to get started. Entries default to INTERNAL; change to SHAREABLE only when approved. INTERNAL facts never appear in replies.',
   ));
+  knowledgePanel.append(element('pre', [
+    '## What we offer',
+    '[INTERNAL] Business summary: One short sentence about the business.',
+    '[INTERNAL] Services overview: A concise overview of the main offerings.',
+    '',
+    '[INTERNAL] Product or service: Name',
+    'Description: Two or three plain-language sentences.',
+    'For: Who this is for.',
+    'Helps with: The main needs it addresses.',
+    'Getting started: The first step, such as arranging a demo.',
+  ].join('\n')));
   const editorLabel = element('label', 'Knowledge base (plain text)');
   const editor = element('textarea');
   editor.className = 'knowledge-editor';
   editor.setAttribute('aria-label', 'Verified business knowledge base');
   let lastSavedContent = '';
   editor.placeholder = [
-    '## Who we are and what we do',
-    '[SHAREABLE] ...',
+    '## What we offer',
+    '[INTERNAL] Business summary: One short sentence about the business.',
+    '[INTERNAL] Services overview: A concise, natural-language overview of the main offerings.',
     '',
-    '## Products',
-    '[SHAREABLE] ...',
-    '[NEEDS TEAM] ...',
-    '[INTERNAL] ...',
+    '[INTERNAL] Product or service: Name',
+    'Description: Two or three plain-language sentences.',
+    'For: Who this is for.',
+    'Helps with: The main needs it addresses.',
+    'Getting started: The first step, such as arranging a demo.',
+    '',
+    'Change INTERNAL to SHAREABLE only after approving the complete entry.',
+    'Add further business facts under other ## headings using explicit status markers.',
   ].join('\n');
   editorLabel.append(editor);
   const saveRow = element('div', undefined, 'row');
@@ -438,13 +478,19 @@ async function renderKnowledge() {
   let openGaps: BusinessKnowledgeGap[] = [];
   try {
     const [knowledge, gaps] = await Promise.all([
-      api<{ content: string }>('/api/dashboard/knowledge-base'),
+      api<{ content: string; whatWeOfferEmpty: boolean }>('/api/dashboard/knowledge-base'),
       api<{ gaps: BusinessKnowledgeGap[] }>('/api/dashboard/knowledge-gaps'),
     ]);
-    editor.value = knowledge.content;
+    editor.value = knowledge.content
+      ? /^##\s+What we offer\s*$/im.test(knowledge.content)
+        ? knowledge.content
+        : `## What we offer\n\n${knowledge.content}`
+      : '## What we offer\n';
     lastSavedContent = knowledge.content;
     openGaps = gaps.gaps;
-    saveStatus.textContent = `${knowledge.content.length} characters loaded`;
+    saveStatus.textContent = knowledge.whatWeOfferEmpty
+      ? 'No approved product or service entries yet.'
+      : `${knowledge.content.length} characters loaded`;
     gapsStatus.textContent = openGaps.length
       ? `${openGaps.length} unanswered question${openGaps.length === 1 ? '' : 's'}`
       : 'No open knowledge gaps.';
@@ -468,6 +514,7 @@ async function renderKnowledge() {
       });
       lastSavedContent = editor.value;
       saveStatus.textContent = 'Knowledge base saved.';
+      await refreshKnowledgeWarning();
     } catch (error) {
       saveStatus.textContent = error instanceof Error ? error.message : 'Could not save knowledge base.';
       saveStatus.classList.add('error');
@@ -785,7 +832,9 @@ async function followExecution(executionId: string) {
               event.stage.startsWith('tool_execution:') ||
               event.stage === 'tool_plan_validation' ||
               event.stage === 'calendar_timezone_resolution' ||
-              event.stage === 'context_construction'
+              event.stage === 'calendar_availability_analysis' ||
+              event.stage === 'context_construction' ||
+              event.stage === 'business_claim_grounding'
             ) {
               details.open = true;
             }
@@ -1038,6 +1087,7 @@ function renderInspector(execution?: Execution) {
     ['Tool outcomes', details.filter((event) =>
       event.stage === 'tool_plan_validation' ||
       event.stage === 'calendar_timezone_resolution' ||
+      event.stage === 'calendar_availability_analysis' ||
       event.stage.startsWith('tool_validation:') ||
       event.stage.startsWith('tool_execution:') ||
       event.stage.startsWith('tool:'))],

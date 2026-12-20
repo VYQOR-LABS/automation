@@ -3,6 +3,7 @@ import { config } from '../../../config.js';
 import { isPendingMeetingTimeProposal } from '../booking-fields.js';
 import {
   getRelativeCalendarDateRange,
+  resolveCalendarDateExpressions,
   resolveWeekdayCalendarDate,
 } from '../../google/calendar/time-range.js';
 import { randomUUID } from 'node:crypto';
@@ -139,9 +140,9 @@ export function resolveCalendarScope(
     'this_week', 'this_weekend', 'next_week', 'last_week', 'this_month', 'last_month',
     'next_month', 'upcoming',
   ]);
-  const isoDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)]
-    .map(([date]) => date);
-  const mentionedDates = isoDates.length > 0 ? isoDates : extractNamedCalendarDates(message);
+  const dateResolution = resolveCalendarDateExpressions(message, timeZone, now);
+  const resolvedDates = dateResolution.dates.flatMap(({ date }) => date ? [date] : []);
+  const mentionedDates = [...new Set(resolvedDates)].sort();
 
   if ('requiresFullContent' in resolved) {
     delete resolved.requiresFullContent;
@@ -154,13 +155,26 @@ export function resolveCalendarScope(
 
   const weekdayDate = resolveWeekdayCalendarDate(message, timeZone, now);
   const relativeRange = getRelativeCalendarDateRange(message, timeZone, now);
-  if (mentionedDates.length > 0) {
-    if (resolved.startDate !== mentionedDates[0] || resolved.endDate !== mentionedDates[1]) {
+  if (relativeRange) {
+    resolved.startDate = relativeRange.startDate;
+    resolved.endDate = relativeRange.endDate;
+    delete resolved.period;
+    adjustments.push('resolved_relative_time_to_local_date_range');
+  } else if (mentionedDates.length > 0) {
+    const firstDate = mentionedDates[0]!;
+    let lastDate = mentionedDates.at(-1)!;
+    if (dateResolution.dates.some(({ flags }) =>
+      flags.some((flag) =>
+        ['weekend', 'public_holiday', 'outside_business_hours'].includes(flag)))) {
+      const alternativeRangeEnd = new Date(`${lastDate}T12:00:00.000Z`);
+      alternativeRangeEnd.setUTCDate(alternativeRangeEnd.getUTCDate() + 7);
+      lastDate = alternativeRangeEnd.toISOString().slice(0, 10);
+    }
+    if (resolved.startDate !== firstDate || resolved.endDate !== lastDate) {
       adjustments.push('replaced_planner_dates_with_user_dates');
     }
-    resolved.startDate = mentionedDates[0];
-    if (mentionedDates[1]) resolved.endDate = mentionedDates[1];
-    else delete resolved.endDate;
+    resolved.startDate = firstDate;
+    resolved.endDate = lastDate;
     delete resolved.period;
   } else if (weekdayDate) {
     if (resolved.startDate !== weekdayDate || resolved.endDate !== weekdayDate) {
@@ -169,11 +183,6 @@ export function resolveCalendarScope(
     resolved.startDate = weekdayDate;
     resolved.endDate = weekdayDate;
     delete resolved.period;
-  } else if (relativeRange) {
-    resolved.startDate = relativeRange.startDate;
-    resolved.endDate = relativeRange.endDate;
-    delete resolved.period;
-    adjustments.push('resolved_relative_time_to_local_date_range');
   } else {
     if ('startDate' in resolved || 'endDate' in resolved) {
       delete resolved.startDate;
@@ -253,7 +262,9 @@ export function resolveSchedulingScope(
 ) {
   const resolved = { ...arguments_ };
   const adjustments: string[] = [];
-  const weekdayDate = resolveWeekdayCalendarDate(message, timeZone, now);
+  const resolvedDate = resolveCalendarDateExpressions(message, timeZone, now)
+    .dates.find(({ date }) => date)?.date;
+  const weekdayDate = resolvedDate ?? resolveWeekdayCalendarDate(message, timeZone, now);
   if (weekdayDate) {
     if (resolved.date !== weekdayDate || resolved.period !== undefined) {
       adjustments.push('resolved_weekday_in_requested_week_to_exact_date');
@@ -262,35 +273,6 @@ export function resolveSchedulingScope(
     delete resolved.period;
   }
   return { arguments: resolved, adjustments };
-}
-
-function extractNamedCalendarDates(message: string) {
-  const monthNumbers: Record<string, number> = {
-    jan: 1, january: 1,
-    feb: 2, february: 2,
-    mar: 3, march: 3,
-    apr: 4, april: 4,
-    may: 5,
-    jun: 6, june: 6,
-    jul: 7, july: 7,
-    aug: 8, august: 8,
-    sep: 9, sept: 9, september: 9,
-    oct: 10, october: 10,
-    nov: 11, november: 11,
-    dec: 12, december: 12,
-  };
-  const matches = [...message.matchAll(
-    /\b(january|february|march|april|may|june|july|august|september|sept|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/gi,
-  )];
-  if (matches.length === 0) return [];
-  const sharedYear = matches.find(([, , , year]) => year)?.[3];
-  const defaultYear = sharedYear ? Number(sharedYear) : new Date().getFullYear();
-  return matches.slice(0, 2).map(([_, monthName, dayText, yearText]) => {
-    const month = monthNumbers[monthName!.toLowerCase()];
-    const day = Number(dayText);
-    const year = Number(yearText ?? defaultYear);
-    return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  });
 }
 
 function getExplicitTimeZone(message: string) {

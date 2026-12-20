@@ -13,4 +13,6 @@ export const db = drizzle(sql, {
   logger: false,
 });
 
+export const closeDatabase = () => sql.end();
+
 export type Database = typeof db;

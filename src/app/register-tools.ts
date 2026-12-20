@@ -28,6 +28,25 @@ const optionalNonEmptyString = (maxLength: number) => z.preprocess(
   (value) => typeof value === 'string' && !value.trim() ? undefined : value,
   z.string().trim().min(1).max(maxLength).optional(),
 );
+const CALENDAR_SEARCH_STOP_WORDS = new Set([
+  'about', 'and', 'booking', 'call', 'calendar', 'client', 'customer', 'demo', 'event',
+  'find', 'for', 'have', 'meeting', 'our', 'project', 'scheduled', 'search', 'the', 'when',
+  'with',
+]);
+
+function matchesBroaderCalendarSearch(
+  event: { summary?: string; description?: string },
+  query: string,
+) {
+  const searchTerms = query.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.filter((term) =>
+    term.length > 2 && !CALENDAR_SEARCH_STOP_WORDS.has(term),
+  ) ?? [];
+  if (searchTerms.length === 0) return false;
+  const searchableText = `${event.summary ?? ''} ${event.description ?? ''}`
+    .toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ');
+  return searchTerms.some((term) => searchableText.includes(term));
+}
+
 function getRequestedRecency(message: string) {
   const dayRange = /\b(?:last|past)\s+(\d{1,3})\s+days?\b/i.exec(message);
   if (dayRange) return `newer_than:${Number(dayRange[1])}d`;
@@ -168,6 +187,7 @@ export function registerAppTools(
   calendarService: CalendarService,
   gmailService: Pick<GmailService, 'listMessages' | 'getMessage'> &
     Partial<Pick<GmailService, 'getThread'>>,
+  liveCalendarLookups = true,
 ) {
   const toolRegistry = new ToolRegistry();
   toolRegistry.register({
@@ -280,18 +300,35 @@ export function registerAppTools(
         ? input.period as CalendarLookupPeriod
         : fallbackPeriod;
       const timeZone = typeof input.timeZone === 'string' ? input.timeZone : config.appTimeZone;
+      const searchQuery = typeof input.q === 'string' ? input.q : undefined;
       const mentionedDates = [...message.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)].map(([date]) => date);
       const startDate = typeof input.startDate === 'string' ? input.startDate : mentionedDates[0];
       const endDate = typeof input.endDate === 'string' ? input.endDate : mentionedDates[1];
       try {
         const upcoming = period === 'upcoming' && !startDate;
-        const events = await calendarService.listEvents({
-          period,
-          timeZone,
-          q: typeof input.q === 'string' ? input.q : undefined,
-          startDate,
-          endDate,
-        }, upcoming ? 50 : 2500, upcoming ? 50 : Number.POSITIVE_INFINITY);
+        let events = liveCalendarLookups
+          ? await calendarService.listEvents({
+              period,
+              timeZone,
+              q: searchQuery,
+              startDate,
+              endDate,
+            }, upcoming ? 50 : 2500, upcoming ? 50 : Number.POSITIVE_INFINITY)
+          : [];
+        let broaderRetryUsed = false;
+        let broaderSearchEventCount = 0;
+        if (liveCalendarLookups && searchQuery && events.length === 0) {
+          broaderRetryUsed = true;
+          const broaderEvents = await calendarService.listEvents({
+            period,
+            timeZone,
+            startDate,
+            endDate,
+          }, upcoming ? 50 : 2500, upcoming ? 50 : Number.POSITIVE_INFINITY);
+          broaderSearchEventCount = broaderEvents.length;
+          events = broaderEvents.filter((event) =>
+            matchesBroaderCalendarSearch(event, searchQuery));
+        }
         const interpretedEvents = events.map((event) => interpretCalendarEvent(event));
         const intelligence = new IntelligenceService();
         const decision = intelligence.understand(typeof input.message === 'string' ? input.message : '');
@@ -315,11 +352,23 @@ export function registerAppTools(
             query: {
               period,
               timeZone,
-              ...(typeof input.q === 'string' ? { q: input.q } : {}),
+              ...(searchQuery ? { q: searchQuery } : {}),
               ...(startDate ? { startDate } : {}),
               ...(endDate ? { endDate } : {}),
+              ...(!liveCalendarLookups ? { mode: 'simulated' } : {}),
             },
             events: selectedEvents,
+            ...(searchQuery
+              ? {
+                  search: {
+                    state: selectedEvents.length > 0 ? 'FOUND' : 'NOT_FOUND',
+                    broaderRetryUsed,
+                    broaderSearchEventCount,
+                    matchingEventCount: selectedEvents.length,
+                  },
+                }
+              : {}),
+            ...(!liveCalendarLookups ? { simulated: true } : {}),
             rankedMatches: ranked
               .filter((match) => {
                 if (match.score <= 0 || !match.value || typeof match.value !== 'object') return false;
@@ -353,6 +402,13 @@ export function registerAppTools(
         preferenceText: { type: 'string', maxLength: 500 },
         preferredTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
         dayPart: { type: 'string', enum: ['morning', 'afternoon', 'evening'] },
+        customerTimeZone: { type: 'string', minLength: 1, maxLength: 100 },
+        customerTimeZoneLabel: { type: 'string', minLength: 1, maxLength: 40 },
+        customerDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+        customerStartTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
+        customerEndTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
+        nairobiStartTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
+        nairobiEndTime: { type: 'string', pattern: '^(?:[01]\\d|2[0-3]):[0-5]\\d$' },
       },
       additionalProperties: false,
     },
@@ -365,6 +421,13 @@ export function registerAppTools(
       preferenceText: z.string().max(500).optional(),
       preferredTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
       dayPart: z.enum(['morning', 'afternoon', 'evening']).optional(),
+      customerTimeZone: optionalNonEmptyString(100),
+      customerTimeZoneLabel: optionalNonEmptyString(40),
+      customerDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      customerStartTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+      customerEndTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+      nairobiStartTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
+      nairobiEndTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
     }).strict().superRefine((value, context) => {
       if (!value.timeZone) return;
       try {
@@ -412,20 +475,25 @@ export function registerAppTools(
         ...(!compoundPreference && dayPart ? { dayPart } : {}),
         ...(preferenceText ? { preferenceText } : {}),
       };
-      const settled = await Promise.allSettled([
-        query
-          ? calendarService.listEvents({
-              startDate: '1970-01-01',
-              endDate: historicalEndDate,
+      const settled = liveCalendarLookups
+        ? await Promise.allSettled([
+            query
+              ? calendarService.listEvents({
+                  startDate: '1970-01-01',
+                  endDate: historicalEndDate,
+                  timeZone,
+                  q: normalizedQuery,
+                }, 2500)
+              : Promise.resolve([]),
+            calendarService.listEvents({
+              ...periodBounds,
               timeZone,
-              q: normalizedQuery,
-            }, 2500)
-          : Promise.resolve([]),
-        calendarService.listEvents({
-          ...periodBounds,
-          timeZone,
-        }, 2500),
-      ]);
+            }, 2500),
+          ])
+        : [
+            { status: 'fulfilled' as const, value: [] },
+            { status: 'fulfilled' as const, value: [] },
+          ];
       const historical = settled[0]!;
       const nextWeek = settled[1]!;
       const branchError = (result: PromiseSettledResult<unknown>) => {
@@ -475,9 +543,21 @@ export function registerAppTools(
             historicalEndDate,
             availabilityStartDate: periodBounds.startDate,
             availabilityEndDate: periodBounds.endDate,
+            ...(!liveCalendarLookups ? { mode: 'simulated' } : {}),
             ...(typeof input.durationMinutes === 'number'
               ? { durationMinutes: input.durationMinutes }
               : {}),
+            ...(typeof input.customerTimeZone === 'string' ? {
+             customerWindow: {
+               timeZone: input.customerTimeZone,
+               timeZoneLabel: input.customerTimeZoneLabel,
+               date: input.customerDate,
+               startTime: input.customerStartTime,
+               endTime: input.customerEndTime,
+               nairobiStartTime: input.nairobiStartTime,
+               nairobiEndTime: input.nairobiEndTime,
+             },
+            } : {}),
             ...preferences,
           },
           retrieval: {
@@ -487,6 +567,7 @@ export function registerAppTools(
             availabilityError: nextWeekError,
             partial: Boolean(historicalError || nextWeekError),
           },
+          ...(!liveCalendarLookups ? { simulated: true } : {}),
           ...analysis,
           ...(nextWeekError ? { candidateSlots: [] } : {}),
         },

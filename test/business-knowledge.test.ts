@@ -2,9 +2,27 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   extractBusinessKnowledgeGapQuestion,
+  hasApprovedOffer,
   parseBusinessKnowledge,
   retrieveBusinessKnowledge,
+  validateBusinessKnowledge,
 } from '../src/modules/organization/business-knowledge.js';
+
+const WHAT_WE_OFFER = [
+  '## What we offer',
+  '[SHAREABLE] Business summary: We build practical software for growing businesses.',
+  '[SHAREABLE] Services overview: Our services include retail POS systems and custom websites.',
+  '[SHAREABLE] Product or service: Retail POS',
+  'Description: The POS brings sales and stock workflows into one place. It helps teams track inventory and issue clear receipts.',
+  'For: Retail shops and pharmacies.',
+  'Helps with: Managing stock and recording sales.',
+  'Getting started: Arrange a product demo with our team.',
+  '[INTERNAL] Product or service: Private internal tool',
+  'Description: This item is only for internal operations. It is not available to customers.',
+  'For: Internal team members.',
+  'Helps with: Internal workflows.',
+  'Getting started: Contact the internal team.',
+].join('\n');
 
 test('knowledge parser requires a status for every fact and preserves sections', () => {
   const facts = parseBusinessKnowledge([
@@ -20,6 +38,37 @@ test('knowledge parser requires a status for every fact and preserves sections',
     { section: 'Products', status: 'needs_team' },
   ]);
   assert.throws(() => parseBusinessKnowledge('## Products\nThe POS supports receipts.'), /needs a .* status/);
+});
+
+test('What we offer has a required layout and complete, explicitly approved entries', () => {
+  assert.throws(
+    () => validateBusinessKnowledge('## Products\n[SHAREABLE] The POS supports receipts.'),
+    /must include a "## What we offer" section/,
+  );
+  assert.throws(
+    () => validateBusinessKnowledge([
+      '## What we offer',
+      '[SHAREABLE] Business summary: We build software.',
+      '[SHAREABLE] Services overview: We build websites.',
+      '[INTERNAL] Product or service: POS',
+      'Description: This is only one sentence.',
+      'For: Shops.',
+      'Helps with: Stock.',
+      'Getting started: Book a demo.',
+    ].join('\n')),
+    /two or three sentences/,
+  );
+
+  assert.equal(validateBusinessKnowledge(WHAT_WE_OFFER).hasApprovedOffer, true);
+  assert.equal(hasApprovedOffer(WHAT_WE_OFFER), true);
+  assert.equal(
+    hasApprovedOffer(WHAT_WE_OFFER.replace(
+      '[SHAREABLE] Product or service: Retail POS',
+      '[INTERNAL] Product or service: Retail POS',
+    )),
+    false,
+  );
+  assert.equal(validateBusinessKnowledge('## What we offer').hasApprovedOffer, false);
 });
 
 test('retrieval exposes only relevant shareable facts and never includes internal text', () => {
@@ -38,7 +87,52 @@ test('retrieval exposes only relevant shareable facts and never includes interna
   assert.equal(result.hasInternalMatch, false);
 });
 
+test('lead questions always retrieve approved What we offer facts and never internal entries', () => {
+  const messages = [
+    'what are the services that you offer ?',
+    'What do you do?',
+    'do u sell POS',
+    'tell me about your company',
+    'which products do you have',
+    "hi, what's your business about?",
+    'What are your servces?',
+    'is this the POS number',
+    'hello',
+  ];
+
+  for (const message of messages) {
+    const result = retrieveBusinessKnowledge(message, WHAT_WE_OFFER);
+    assert.equal(result.isOrganizationalEnquiry, true, message);
+    assert.equal(result.isProjectEnquiry, true, message);
+    assert.equal(result.knowledgeGapRequired, message.includes('number'), message);
+    assert.ok(result.facts.some((fact) => /Services overview: Our services include retail POS systems/.test(fact)), message);
+    assert.ok(result.facts.some((fact) => /For: Retail shops and pharmacies/.test(fact)), message);
+    assert.doesNotMatch(result.facts.join('\n'), /Private internal tool|Internal team members/);
+  }
+
+  const returningGreeting = retrieveBusinessKnowledge(
+    'hello',
+    WHAT_WE_OFFER,
+    [{ role: 'user', content: 'Hi there.' }],
+  );
+  assert.equal(returningGreeting.isOrganizationalEnquiry, false);
+  assert.deepEqual(returningGreeting.facts, []);
+
+  const emptyKnowledge = retrieveBusinessKnowledge('What services do you offer?', '');
+  assert.equal(emptyKnowledge.knowledgeGapRequired, true);
+  assert.ok(emptyKnowledge.facts.some((fact) => /KNOWLEDGE GAP/.test(fact)));
+});
+
 test('unknown and internal-only questions require team confirmation', () => {
+  const highStakesUnknown = retrieveBusinessKnowledge(
+    'Does the POS keep an audit log of price changes and who made them?',
+    '',
+  );
+  assert.equal(highStakesUnknown.isOrganizationalEnquiry, true);
+  assert.equal(highStakesUnknown.isProjectEnquiry, true);
+  assert.equal(highStakesUnknown.knowledgeGapRequired, true);
+  assert.ok(highStakesUnknown.facts.some((fact) => /KNOWLEDGE GAP/.test(fact)));
+
   const unknown = retrieveBusinessKnowledge('What are your business hours?', '');
   assert.equal(unknown.knowledgeGapRequired, true);
   assert.ok(unknown.facts.some((fact) => /team will confirm that point/.test(fact)));

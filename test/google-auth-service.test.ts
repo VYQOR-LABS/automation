@@ -12,9 +12,28 @@ import type {
   GoogleTokenStore,
 } from '../src/modules/google/google-token-store.js';
 import { GoogleTokenStoreError } from '../src/modules/google/google-token-store.js';
+import { googleErrorMetadata } from '../src/modules/google/google-auth/utils.js';
 
 const refreshToken = 'environment-refresh-token';
 const futureExpiry = Date.now() + 60 * 60 * 1000;
+
+test('Google OAuth error metadata includes the provider error code without response details', () => {
+  const metadata = googleErrorMetadata(Object.assign(new Error('Request failed'), {
+    response: {
+      status: 401,
+      data: {
+        error: 'invalid_client',
+        error_description: 'Client secret was rejected',
+      },
+    },
+  }));
+
+  assert.deepEqual(metadata, {
+    errorType: 'Error',
+    statusCode: 401,
+    oauthErrorCode: 'invalid_client',
+  });
+});
 
 function createOAuthClient() {
   return new google.auth.OAuth2(

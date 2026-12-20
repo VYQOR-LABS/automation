@@ -80,6 +80,7 @@ export type AiProviderResponse = {
   provider: string;
   model: string;
   content: string;
+  finishReason?: string;
 };
 
 export type AiPlannedTool = {
@@ -113,6 +114,7 @@ export type AiPlanningResponse = {
   model: string;
   raw: string;
   decision: AiPlanningDecision;
+  finishReason?: string;
 };
 
 export interface AiProvider {

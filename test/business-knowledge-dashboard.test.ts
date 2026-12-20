@@ -7,6 +7,17 @@ import type {
   BusinessKnowledgeServiceContract,
 } from '../src/modules/organization/business-knowledge.service.js';
 
+const whatWeOfferContent = [
+  '## What we offer',
+  '[SHAREABLE] Business summary: We build practical software for growing businesses.',
+  '[SHAREABLE] Services overview: Our services include retail POS systems and custom websites.',
+  '[SHAREABLE] Product or service: Retail POS',
+  'Description: The POS brings sales and stock workflows into one place. It helps teams track inventory and issue clear receipts.',
+  'For: Retail shops and pharmacies.',
+  'Helps with: Managing stock and recording sales.',
+  'Getting started: Arrange a product demo with our team.',
+].join('\n');
+
 test('dashboard can edit validated business knowledge and resolve a gap with an approved fact', async () => {
   const originalToken = config.dashboardToken;
   config.dashboardToken = 'business-knowledge-test-token';
@@ -47,7 +58,7 @@ test('dashboard can edit validated business knowledge and resolve a gap with an 
       headers,
     });
     assert.equal(read.statusCode, 200);
-    assert.deepEqual(read.json(), { content: '' });
+    assert.deepEqual(read.json(), { content: '', whatWeOfferEmpty: true });
 
     const invalid = await app.inject({
       method: 'PUT',
@@ -62,10 +73,45 @@ test('dashboard can edit validated business knowledge and resolve a gap with an 
       method: 'PUT',
       url: '/api/dashboard/knowledge-base',
       headers,
-      payload: { content: '## Products\n[SHAREABLE] The POS supports receipts.' },
+      payload: { content: whatWeOfferContent },
     });
     assert.equal(saved.statusCode, 200);
-    assert.match(content, /\[SHAREABLE\] The POS supports receipts/);
+    assert.deepEqual(saved.json(), { saved: true });
+    assert.equal(content, whatWeOfferContent);
+
+    const savedRead = await app.inject({
+      method: 'GET',
+      url: '/api/dashboard/knowledge-base',
+      headers,
+    });
+    assert.deepEqual(savedRead.json(), {
+      content: whatWeOfferContent,
+      whatWeOfferEmpty: false,
+    });
+
+    const emptied = await app.inject({
+      method: 'PUT',
+      url: '/api/dashboard/knowledge-base',
+      headers,
+      payload: { content: '## What we offer' },
+    });
+    assert.equal(emptied.statusCode, 200);
+    const emptyRead = await app.inject({
+      method: 'GET',
+      url: '/api/dashboard/knowledge-base',
+      headers,
+    });
+    assert.deepEqual(emptyRead.json(), {
+      content: '## What we offer',
+      whatWeOfferEmpty: true,
+    });
+
+    await app.inject({
+      method: 'PUT',
+      url: '/api/dashboard/knowledge-base',
+      headers,
+      payload: { content: whatWeOfferContent },
+    });
 
     const gapList = await app.inject({
       method: 'GET',

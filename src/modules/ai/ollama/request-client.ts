@@ -16,6 +16,8 @@ import {
 import { OllamaRequestQueue } from './request-queue.js';
 
 type OllamaChatResponse = {
+  done?: boolean;
+  done_reason?: string;
   message?: {
     content?: unknown;
   };
@@ -26,7 +28,7 @@ type OllamaChatResponse = {
 };
 
 export class OllamaRequestClient {
-  private readonly inFlightRequests = new Map<string, Promise<string>>();
+  private readonly inFlightRequests = new Map<string, Promise<{ content: string; finishReason: string }>>();
   private readonly planningInFlight = new Map<string, Promise<AiPlanningResponse>>();
   private readonly requestQueue: OllamaRequestQueue;
 
@@ -72,10 +74,12 @@ export class OllamaRequestClient {
     }
 
     try {
+      const response = await responsePromise;
       return {
         provider: 'ollama',
         model: this.settings.ollamaModel,
-        content: await responsePromise,
+        content: response.content,
+        finishReason: response.finishReason,
       };
     } finally {
       if (this.inFlightRequests.get(requestKey) === responsePromise) {
@@ -168,6 +172,7 @@ export class OllamaRequestClient {
         }
         const raw = typeof payload.message?.content === 'string' ? payload.message.content : '';
         if (!raw.trim()) throw new AiProviderError('AI_PROVIDER_INVALID_RESPONSE');
+        const finishReason = payload.done_reason ?? (payload.done ? 'stop' : 'unknown');
         await safeInput.trace?.({
           stage: 'model_output',
           model: this.settings.ollamaModel,
@@ -175,6 +180,7 @@ export class OllamaRequestClient {
           durationMs: Date.now() - requestStartedAt,
           metadata: {
             queueWaitMs,
+            finishReason,
             ...(typeof payload.total_duration === 'number'
               ? { serverTotalDurationMs: payload.total_duration / 1_000_000 }
               : {}),
@@ -217,9 +223,10 @@ export class OllamaRequestClient {
           queueWaitMs,
           requestDurationMs: Date.now() - requestStartedAt,
           responseLength: raw.length,
+          finishReason,
           success: true,
         }, 'Ollama planning response completed');
-        return { provider: 'ollama', model: this.settings.ollamaModel, raw, decision };
+        return { provider: 'ollama', model: this.settings.ollamaModel, raw, decision, finishReason };
       } finally {
         clearTimeout(timer);
       }
@@ -235,7 +242,7 @@ export class OllamaRequestClient {
   private async requestReply(
     input: AiProviderInput,
     contextLines: string[],
-  ): Promise<string> {
+  ): Promise<{ content: string; finishReason: string }> {
     const url = `${this.settings.ollamaBaseUrl.replace(/\/+$/, '')}/api/chat`;
     const requestStartedAt = Date.now();
     const toolResults = input.toolResults?.length
@@ -287,7 +294,7 @@ export class OllamaRequestClient {
     ];
     const promptLength = messages.reduce((total, message) => total + message.content.length, 0);
     const estimatedContextTokens = Math.ceil(promptLength / 3) +
-      this.settings.ollamaNumPredict + 128;
+      (input.maxTokens ?? this.settings.ollamaNumPredict) + 128;
     const numCtx = Math.max(this.settings.ollamaNumCtx, estimatedContextTokens);
     const requestBody = {
       model: this.settings.ollamaModel,
@@ -405,6 +412,7 @@ export class OllamaRequestClient {
       );
       throw new AiProviderError('AI_PROVIDER_INVALID_RESPONSE');
     }
+    const finishReason = payload.done_reason ?? (payload.done ? 'stop' : 'unknown');
 
     logger.info(
       {
@@ -412,6 +420,7 @@ export class OllamaRequestClient {
         provider: 'ollama',
         model: this.settings.ollamaModel,
         durationMs: Date.now() - requestStartedAt,
+        finishReason,
       },
       'Ollama response completed',
     );
@@ -420,7 +429,8 @@ export class OllamaRequestClient {
       model: this.settings.ollamaModel,
       output: content,
       durationMs: Date.now() - requestStartedAt,
+      metadata: { finishReason },
     });
-    return content;
+    return { content, finishReason };
   }
 }

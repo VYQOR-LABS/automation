@@ -8,7 +8,10 @@ import { ExecutionTraceService } from '../../modules/observability/execution-tra
 import { resolveWeekdayCalendarDate } from '../../modules/google/calendar/time-range.js';
 import { CustomerReplyValidationError } from '../../modules/whatsapp/compose-reply.js';
 import { ModelCallError } from '../../modules/ai/provider/retry.js';
-import { parseBusinessKnowledge } from '../../modules/organization/business-knowledge.js';
+import {
+  hasApprovedOffer,
+  validateBusinessKnowledge,
+} from '../../modules/organization/business-knowledge.js';
 import { validateCompanyFacts, type VerifiedCompanyFacts } from '../../modules/organization/company-facts.js';
 import { holdModelFailureForHuman } from './model-failure.js';
 import type { AppRouteContext } from './types.js';
@@ -164,7 +167,8 @@ export async function registerDashboardRoutes(
   api.get('/api/dashboard/knowledge-base', async (request, reply) => {
     if (!await authorizeDashboard(request, reply)) return;
     reply.header('cache-control', 'no-store');
-    return { content: await context.businessKnowledgeService.getContent() };
+    const content = await context.businessKnowledgeService.getContent();
+    return { content, whatWeOfferEmpty: !hasApprovedOffer(content) };
   });
 
   api.get('/api/dashboard/company-facts', async (request, reply) => {
@@ -207,7 +211,7 @@ export async function registerDashboardRoutes(
     if (!await authorizeDashboard(request, reply)) return;
     const { content } = knowledgeBaseBodySchema.parse(request.body);
     try {
-      parseBusinessKnowledge(content);
+      validateBusinessKnowledge(content);
     } catch (error) {
       return reply.code(400).send({
         error: 'invalid_knowledge_base',

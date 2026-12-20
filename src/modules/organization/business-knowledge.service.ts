@@ -2,7 +2,7 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { businessKnowledgeBases, businessKnowledgeGaps } from '../../db/schema.js';
 import {
-  parseBusinessKnowledge,
+  validateBusinessKnowledge,
   type BusinessKnowledgeStatus,
 } from './business-knowledge.js';
 
@@ -50,7 +50,7 @@ export class BusinessKnowledgeService {
   }
 
   async saveContent(content: string) {
-    parseBusinessKnowledge(content);
+    validateBusinessKnowledge(content);
     await db.insert(businessKnowledgeBases)
       .values({ id: KNOWLEDGE_BASE_ID, content, updatedAt: new Date() })
       .onConflictDoUpdate({
@@ -120,8 +120,12 @@ export class BusinessKnowledgeService {
       if (!knowledgeBase) throw new Error('Business knowledge base could not be loaded.');
 
       const addition = `## ${input.section}\n[${input.status.replace('_', ' ').toUpperCase()}] ${input.content}`;
-      const content = `${knowledgeBase.content.trimEnd()}${knowledgeBase.content.trim() ? '\n\n' : ''}${addition}`;
-      parseBusinessKnowledge(content);
+      const base = knowledgeBase.content.trim() || '## What we offer';
+      const withOfferSection = /^##\s+What we offer\s*$/im.test(base)
+        ? base
+        : `## What we offer\n\n${base}`;
+      const content = `${withOfferSection.trimEnd()}\n\n${addition}`;
+      validateBusinessKnowledge(content);
       await transaction.update(businessKnowledgeBases)
         .set({ content, updatedAt: new Date() })
         .where(eq(businessKnowledgeBases.id, KNOWLEDGE_BASE_ID));

@@ -9,6 +9,7 @@
     "build:dashboard": "tsc -p tsconfig.dashboard.json",
     "start": "node dist/src/index.js",
     "workers": "tsx src/workers/index.ts",
+    "website:crawl": "tsx scripts/crawl-website.ts",
     "assistant:evaluate": "DOTENV_CONFIG_QUIET=true tsx scripts/assistant-evaluation.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

@@ -158,6 +158,38 @@ export const businessKnowledgeGaps = pgTable('business_knowledge_gaps', {
     .on(table.resolvedAt, table.occurrences, table.lastSeenAt),
 ]);
 
+export const websiteKnowledgePages = pgTable('website_knowledge_pages', {
+  url: text('url').primaryKey(),
+  title: text('title').notNull(),
+  contentHash: varchar('content_hash', { length: 64 }).notNull(),
+  lastReadAt: timestamp('last_read_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const websiteKnowledgeFacts = pgTable('website_knowledge_facts', {
+  id: varchar('id', { length: 64 }).primaryKey(),
+  sourceType: varchar('source_type', { length: 32 }).notNull().default('website'),
+  sourceUrl: text('source_url').notNull().references(() => websiteKnowledgePages.url, {
+    onDelete: 'cascade',
+  }),
+  sourceTitle: text('source_title').notNull(),
+  category: varchar('category', { length: 64 }).notNull(),
+  content: text('content').notNull(),
+  status: varchar('status', { length: 32 }).notNull().default('shareable'),
+  contentHash: varchar('content_hash', { length: 64 }).notNull().unique(),
+  lastReadAt: timestamp('last_read_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index('website_knowledge_facts_status_category_idx').on(table.status, table.category),
+  index('website_knowledge_facts_source_url_idx').on(table.sourceUrl),
+]);
+
+export const websiteKnowledgeIgnoredContent = pgTable('website_knowledge_ignored_content', {
+  id: varchar('id', { length: 64 }).primaryKey(),
+  sourceUrl: text('source_url').notNull(),
+  reason: varchar('reason', { length: 64 }).notNull(),
+  contentHash: varchar('content_hash', { length: 64 }).notNull(),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const verifiedCompanyFacts = pgTable('verified_company_facts', {
   id: varchar('id', { length: 32 }).primaryKey(),
   facts: jsonb('facts').$type<{

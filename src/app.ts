@@ -199,7 +199,11 @@ export async function buildApp(
         : result.result;
     },
   };
-  const toolRegistry = registerAppTools(calendarService, gmailService);
+  const toolRegistry = registerAppTools(
+    calendarService,
+    gmailService,
+    config.flowComplete,
+  );
 
   const messagingService = new MessagingService();
   const conversationMemoryService =

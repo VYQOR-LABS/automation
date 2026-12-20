@@ -19,6 +19,7 @@ import type {
 import type { ExecutionTraceService } from '../../observability/execution-trace.service.js';
 import { elapsedMs } from './utils.js';
 import { callModelWithRetry, getConfiguredModelHost, ModelCallError } from '../provider/retry.js';
+import { resolveCalendarDateExpressions } from '../../google/calendar/time-range.js';
 
 type PlanningOptions = {
   aiProvider: AiProvider;
@@ -99,6 +100,10 @@ export async function planRequest(options: PlanningOptions): Promise<PlanningRes
   } = options;
   const planningStartedAt = process.hrtime.bigint();
   const intelligence = intelligenceService.understand(request.message, memoryMatches);
+  const dateResolution = resolveCalendarDateExpressions(
+    request.message,
+    config.appTimeZone,
+  );
   const accountOwnerName = await resolveOwnerName?.(request.userId);
   await executionTrace?.record(executionId, {
     stage: 'intent_entity_extraction',
@@ -189,6 +194,7 @@ export async function planRequest(options: PlanningOptions): Promise<PlanningRes
         'Non-binding policy reminder: use Calendar or Gmail only when the customer explicitly asks about availability, booking, or retrieving a past email, quotation, or document. A recipient address or a request to send something by email is not a request to search Gmail.',
         `Possible named entities (non-binding): ${intelligence.entities.map(({ original }) => original).join(', ') || 'none'}.`,
         `Possible time expressions (non-binding): ${intelligence.timeExpressions.join(', ') || 'none'}.`,
+        `Non-binding resolved customer date/time expressions for ${dateResolution.asOfDate} in ${dateResolution.timeZone}: ${JSON.stringify(dateResolution)}. Use these exact dates and weekdays rather than repeating relative wording.`,
         `Possible search terms (non-binding): ${intelligence.searchTerms.join(', ')}.`,
         ...(intelligence.booking
           ? [`Non-binding extracted booking facts: ${JSON.stringify(intelligence.booking)}. Do not ask for a date, time preference, or duration already present; the authenticated owner's calendar can be checked without a meeting topic.`]
@@ -219,7 +225,10 @@ export async function planRequest(options: PlanningOptions): Promise<PlanningRes
                 bookingState: request.bookingState,
                 context,
                 organizationalKnowledge,
-                planningHints: [`Backup model policy: follow the understanding intent and do not select Calendar or Gmail unless availability, booking, or past email/document retrieval is explicitly requested. Customer intents: ${intelligence.customerIntents.join(', ') || 'unclear'}.`],
+                planningHints: [
+                  `Backup model policy: follow the understanding intent and do not select Calendar or Gmail unless availability, booking, or past email/document retrieval is explicitly requested. Customer intents: ${intelligence.customerIntents.join(', ') || 'unclear'}.`,
+                  `Non-binding resolved customer date/time expressions for ${dateResolution.asOfDate} in ${dateResolution.timeZone}: ${JSON.stringify(dateResolution)}.`,
+                ],
                 availableTools: lookupTools,
               }),
               provider: aiProvider.backupProvider.constructor.name,

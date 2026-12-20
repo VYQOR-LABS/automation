@@ -51,22 +51,26 @@ export class GroqService implements AiProvider {
       const response = await this.withQuotaFailover(input.flowId, 'response', (client) =>
         client.chat.completions.create(request));
       const content = response.choices[0]?.message.content ?? '';
+      const finishReason = response.choices[0]?.finish_reason ?? 'unknown';
       await safeInput.trace?.({
         stage: 'model_output',
         model: this.settings.groqAiModel,
         output: content,
         durationMs: Date.now() - startedAt,
+        metadata: { finishReason },
       });
       logger.info({
         flowId: input.flowId,
         provider: 'groq',
         model: this.settings.groqAiModel,
         durationMs: Date.now() - startedAt,
+        finishReason,
       }, 'Groq response completed');
       return {
         provider: 'groq',
         model: this.settings.groqAiModel,
         content: content.trim(),
+        finishReason,
       };
     } catch (error) {
       logger.error({
@@ -101,11 +105,13 @@ export class GroqService implements AiProvider {
       const response = await this.withQuotaFailover(input.flowId, 'planning', (client) =>
         client.chat.completions.create(request));
       const raw = response.choices[0]?.message.content ?? '';
+      const finishReason = response.choices[0]?.finish_reason ?? 'unknown';
       await safeInput.trace?.({
         stage: 'model_output',
         model: this.settings.groqAiModel,
         output: raw,
         durationMs: Date.now() - startedAt,
+        metadata: { finishReason },
       });
       logger.info({
         flowId: input.flowId,
@@ -113,12 +119,14 @@ export class GroqService implements AiProvider {
         model: this.settings.groqAiModel,
         durationMs: Date.now() - startedAt,
         responseLength: raw.length,
+        finishReason,
       }, 'Groq planning response completed');
       return {
         provider: 'groq',
         model: this.settings.groqAiModel,
         raw,
         decision: parsePlanningJson(raw),
+        finishReason,
       };
     } catch (error) {
       logger.error({

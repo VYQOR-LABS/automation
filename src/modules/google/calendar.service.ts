@@ -10,9 +10,15 @@ import type { CalendarLookupOptions } from './calendar/time-range.js';
 export {
   getCalendarLookupTimeRange,
   getRelativeCalendarDateRange,
+  resolveCalendarDateExpressions,
   resolveWeekdayCalendarDate,
 } from './calendar/time-range.js';
-export type { CalendarLookupOptions, CalendarLookupPeriod } from './calendar/time-range.js';
+export type {
+  CalendarDateResolution,
+  CalendarLookupOptions,
+  CalendarLookupPeriod,
+  ResolvedCalendarDate,
+} from './calendar/time-range.js';
 
 type CalendarEventResult = {
   id: string;

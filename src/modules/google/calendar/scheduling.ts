@@ -154,21 +154,38 @@ function schedulingPreferenceClauses(preferenceText: string) {
       | undefined;
     const after = /\bafter\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i.exec(clause);
     const before = /\bbefore\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i.exec(clause);
-    const clockMinute = (match: RegExpExecArray | null, defaultAfternoon: boolean) => {
-      if (!match) return undefined;
-      let hour = Number(match[1]);
+    const between = /\bbetween\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\s+(?:and|to)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i.exec(clause);
+    const clockMinute = (
+      hourValue: string | undefined,
+      minuteValue: string | undefined,
+      suffix: string | undefined,
+      defaultAfternoon: boolean,
+    ) => {
+      if (!hourValue) return undefined;
+      let hour = Number(hourValue);
       if (hour < 1 || hour > 12) return undefined;
-      if (/p/i.test(match[3] ?? '') || !match[3] && defaultAfternoon && hour <= 7) hour += 12;
-      if (/a/i.test(match[3] ?? '') && hour === 12) hour = 0;
-      return hour * 60 + Number(match[2] ?? 0);
+      const isAfternoon = /p/i.test(suffix ?? '') ||
+        !suffix && defaultAfternoon && hour <= 7;
+      if (suffix || isAfternoon) hour = hour % 12 + (isAfternoon ? 12 : 0);
+      return hour * 60 + Number(minuteValue ?? 0);
     };
-    const start = after
-      ? clockMinute(after, true)
+    const betweenStart = between
+      ? clockMinute(between[1], between[2], between[3] ?? between[6], false)
+      : undefined;
+    const betweenEnd = between
+      ? clockMinute(between[4], between[5], between[6] ?? between[3], false)
+      : undefined;
+    const start = between
+      ? betweenStart
+      : after
+      ? clockMinute(after[1], after[2], after[3], true)
       : dayPart
         ? configuredMinutes(config.bookingTimeWindows[dayPart].start)
         : undefined;
-    const end = before
-      ? clockMinute(before, false)
+    const end = between
+      ? betweenEnd
+      : before
+      ? clockMinute(before[1], before[2], before[3], false)
       : dayPart
         ? configuredMinutes(config.bookingTimeWindows[dayPart].end)
         : undefined;
@@ -176,12 +193,13 @@ function schedulingPreferenceClauses(preferenceText: string) {
       weekday: weekday.toLowerCase(),
       ...(start !== undefined ? { start } : {}),
       ...(end !== undefined ? { end } : {}),
+      ...(between ? { durationBounded: true } : {}),
     }];
   });
   return { clauses, excludedWeekdays };
 }
 
-function filterSchedulingCandidates<T extends { date: string; time: string }>(
+function filterSchedulingCandidates<T extends { date: string; time: string; durationMinutes?: number }>(
   candidates: T[],
   preferenceText: string | undefined,
   timeZone: string,
@@ -200,8 +218,12 @@ function filterSchedulingCandidates<T extends { date: string; time: string }>(
     const candidateMinute = hour! * 60 + minute!;
     return clauses.some((clause) =>
       clause.weekday === weekday &&
-      (clause.start === undefined || candidateMinute > clause.start) &&
-      (clause.end === undefined || candidateMinute < clause.end));
+      (clause.start === undefined || (clause.durationBounded
+        ? candidateMinute >= clause.start
+        : candidateMinute > clause.start)) &&
+      (clause.end === undefined || (clause.durationBounded
+        ? candidateMinute + (candidate.durationMinutes ?? 0) <= clause.end
+        : candidateMinute < clause.end)));
   });
 }
 

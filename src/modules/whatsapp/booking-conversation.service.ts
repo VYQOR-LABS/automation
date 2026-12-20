@@ -505,8 +505,10 @@ export class BookingConversationService {
     const text = input.message.trim();
     if (!text) return { handled: false };
     const intents = detectCustomerIntents(text);
+    const meaningfulIntents = intents.filter((intent) =>
+      !['greeting_or_presence_check', 'thanks_or_acknowledgement'].includes(intent));
     if (
-      hasNonSchedulingCustomerIntent(intents) &&
+      hasNonSchedulingCustomerIntent(meaningfulIntents) &&
       intents.some((intent) =>
         ['availability_question', 'demo_or_meeting_request'].includes(intent))
     ) {
@@ -533,7 +535,7 @@ export class BookingConversationService {
         const hadActiveState = Boolean(state && isActive(state));
         if (
           hadActiveState &&
-          hasNonSchedulingCustomerIntent(intents)
+          hasNonSchedulingCustomerIntent(meaningfulIntents)
         ) {
           return { state, result: { handled: false, pending: true } };
         }

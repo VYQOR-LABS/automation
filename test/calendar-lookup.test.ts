@@ -7,13 +7,20 @@ import {
   CalendarService,
   getCalendarLookupTimeRange,
   getRelativeCalendarDateRange,
+  resolveCalendarDateExpressions,
   resolveWeekdayCalendarDate,
   type CalendarLookupOptions,
 } from '../src/modules/google/calendar.service.js';
 import {
+  convertCalendarTimeZone,
+  resolveCustomerCalendarWindow,
+} from '../src/modules/google/calendar/time-range.js';
+import { analyzeCalendarSchedulingEvents } from '../src/modules/google/calendar/scheduling.js';
+import {
   resolveCalendarScope,
   resolveSchedulingScope,
 } from '../src/modules/ai/orchestrator/tool-execution.js';
+import { createComposeReplySummary } from '../src/modules/ai/orchestrator/response.js';
 import type { calendar_v3 } from 'googleapis';
 import { GoogleAuthError } from '../src/modules/google/google.service.js';
 import { getGoogleRequestUrl } from '../src/modules/google/google-api-logger.js';
@@ -24,6 +31,135 @@ import { gmailSearchParameters } from '../src/modules/google/gmail-search-schema
 const fixedNow = new Date('2026-11-20T12:00:00.000Z');
 const weekdayNowMonday = new Date('2026-12-07T06:00:00.000Z');
 const weekdayNowWednesday = new Date('2026-12-09T06:00:00.000Z');
+
+test('customer-local scheduling windows convert to Nairobi with the date-specific timezone offset', () => {
+  const now = new Date('2026-12-11T08:00:00.000Z');
+  const ukWindow = resolveCustomerCalendarWindow(
+    'Can we have a 30-minute call on Monday between 9 and 11 UK time?',
+    now,
+  );
+  assert.deepEqual(ukWindow, {
+    date: '2026-12-14',
+    startTime: '09:00',
+    endTime: '11:00',
+    timeZone: 'Europe/London',
+    timeZoneLabel: 'UK time',
+    nairobiDate: '2026-12-14',
+    nairobiStartTime: '12:00',
+    nairobiEndTime: '14:00',
+  });
+  assert.deepEqual(
+    convertCalendarTimeZone('2026-12-14', '09:00', 'America/New_York', 'Africa/Nairobi'),
+    { date: '2026-12-14', time: '17:00' },
+  );
+  assert.deepEqual(
+    convertCalendarTimeZone('2026-12-14', '09:00', 'Asia/Dubai', 'Africa/Nairobi'),
+    { date: '2026-12-14', time: '08:00' },
+  );
+  assert.deepEqual(
+    convertCalendarTimeZone('2026-07-13', '09:00', 'Europe/London', 'Africa/Nairobi'),
+    { date: '2026-07-13', time: '11:00' },
+  );
+});
+
+test('candidate slot filtering respects a converted time window and meeting duration', () => {
+  const result = analyzeCalendarSchedulingEvents(
+    [],
+    [],
+    'Africa/Nairobi',
+    new Date('2026-12-11T08:00:00.000Z'),
+    'next_week',
+    { preferenceText: 'Monday between 12pm and 2pm' },
+    30,
+    '2026-12-14',
+  );
+  assert.ok(result.candidateSlots.length > 0);
+  assert.ok(result.candidateSlots.every(({ time, durationMinutes }) => {
+    const [hour, minute] = time.split(':').map(Number);
+    const starts = hour! * 60 + minute!;
+    return starts >= 12 * 60 && starts + durationMinutes <= 14 * 60;
+  }));
+});
+
+test('calendar expressions resolve ordinal dates, before-weekday alternatives, and time in Nairobi', () => {
+  const resolution = resolveCalendarDateExpressions(
+    'Book the demo for the 31st at 10am, or the Thursday before.',
+    'Africa/Nairobi',
+    new Date('2026-12-10T08:00:00.000Z'),
+  );
+  assert.deepEqual(resolution.dates.map(({ date, weekday }) => ({ date, weekday })), [
+    { date: '2026-12-31', weekday: 'Thursday' },
+    { date: '2026-12-24', weekday: 'Thursday' },
+  ]);
+  assert.equal(resolution.times[0]?.time, '10:00');
+});
+
+test('date resolver identifies weekend and nonexistent calendar dates', () => {
+  const sunday = resolveCalendarDateExpressions(
+    'Come on the 15th.',
+    'Africa/Nairobi',
+    new Date('2023-01-02T08:00:00.000Z'),
+  );
+  assert.equal(sunday.dates[0]?.date, '2023-01-15');
+  assert.ok(sunday.dates[0]?.flags.includes('weekend'));
+
+  const invalid = resolveCalendarDateExpressions(
+    'Could we meet on February 31st?',
+    'Africa/Nairobi',
+    new Date('2026-01-10T08:00:00.000Z'),
+  );
+  assert.ok(invalid.dates.some((entry) =>
+    entry.date === null && entry.flags.includes('date_does_not_exist')));
+
+  const ambiguousTime = resolveCalendarDateExpressions(
+    'Can we meet tomorrow at 4?',
+    'Africa/Nairobi',
+    new Date('2026-12-10T08:00:00.000Z'),
+  );
+  assert.deepEqual(ambiguousTime.times[0]?.options, ['04:00', '16:00']);
+  assert.ok(ambiguousTime.times[0]?.flags.includes('ambiguous_time'));
+});
+
+test('calendar lookup scope covers both ordinal date alternatives', () => {
+  assert.deepEqual(
+    resolveCalendarScope(
+      'Book the demo for the 31st at 10am, or the Thursday before.',
+      { period: 'next_week' },
+      'Africa/Nairobi',
+      new Date('2026-12-10T08:00:00.000Z'),
+    ).arguments,
+    {
+      startDate: '2026-12-24',
+      endDate: '2026-12-31',
+    },
+  );
+});
+
+test('Sunday availability stays calendar-free but explains the non-working day and offers a working-day alternative', () => {
+  const summary = createComposeReplySummary(
+    'Can we meet on the 15th?',
+    [{
+      tool: 'calendar_lookup',
+      success: true,
+      data: {
+        query: {
+          timeZone: 'Africa/Nairobi',
+          startDate: '2023-01-15',
+          endDate: '2023-01-22',
+        },
+        events: [],
+      },
+    }],
+    undefined,
+    new Date('2023-01-02T08:00:00.000Z'),
+  );
+
+  assert.equal(summary.isFree, true);
+  assert.equal(summary.calendarState, 'FREE');
+  assert.equal(summary.availabilityRefusalReason, 'non_working_day');
+  assert.equal(summary.requestedDateOptions?.[0]?.status, 'not_working_hours');
+  assert.match(summary.suggestedTimes?.[0] ?? '', /Monday, 16 January 2023/);
+});
 
 test('weekday in an explicit next week resolves to the same exact date on Monday and Wednesday', () => {
   const message = 'Any slot next week Tuesday?';
@@ -189,11 +325,117 @@ test('Calendar lookup returns an actual empty list when Google returns no events
   );
 });
 
+test('named calendar searches retry once without query terms and distinguish unrelated events', async () => {
+  const requests: calendar_v3.Params$Resource$Events$List[] = [];
+  const service = createCalendarService(async (params) => {
+    requests.push(params);
+    return {
+      status: 200,
+      data: {
+        items: params.q
+          ? []
+          : [{
+              id: 'safariman-demo',
+              summary: 'SafariMan demo',
+              start: { dateTime: '2026-12-15T10:00:00+03:00' },
+              end: { dateTime: '2026-12-15T11:00:00+03:00' },
+            }],
+      },
+    };
+  });
+  const tools = registerAppTools(service, {
+    listMessages: async () => [],
+    getMessage: async () => ({}),
+  });
+  const input = tools.validateInput('calendar_lookup', {
+    q: 'SafariMan demo',
+    startDate: '2026-12-15',
+    endDate: '2026-12-15',
+    timeZone: 'Africa/Nairobi',
+  });
+  const result = await tools.execute('calendar_lookup', {
+    ...input,
+    message: 'When is the SafariMan demo?',
+  }) as {
+    success: boolean;
+    data: {
+      events: Array<{ summary?: string }>;
+      search: {
+        state: string;
+        broaderRetryUsed: boolean;
+        broaderSearchEventCount: number;
+      };
+    };
+  };
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]?.q, 'SafariMan demo');
+  assert.equal(requests[1]?.q, undefined);
+  assert.equal(result.success, true);
+  assert.equal(result.data.search.state, 'FOUND');
+  assert.equal(result.data.search.broaderRetryUsed, true);
+  assert.equal(result.data.search.broaderSearchEventCount, 1);
+  assert.equal(result.data.events[0]?.summary, 'SafariMan demo');
+});
+
 test('calendar tool treats empty optional planner arguments as omitted', async () => {
   const requests: calendar_v3.Params$Resource$Events$List[] = [];
   const service = createCalendarService(async (params) => {
     requests.push(params);
     return { status: 200, data: { items: [] } };
+  });
+
+  test('test-mode calendar lookup returns simulated results without calling Google', async () => {
+    let lookupCount = 0;
+    const service = createCalendarService(async () => {
+      lookupCount += 1;
+      throw new Error('Test mode must not call Google.');
+    });
+    const tools = registerAppTools(service, {
+      listMessages: async () => [],
+      getMessage: async () => ({}),
+    }, false);
+    const input = tools.validateInput('calendar_lookup', {
+      startDate: '2026-12-31',
+      timeZone: 'Africa/Nairobi',
+    });
+    const result = await tools.execute('calendar_lookup', {
+      ...input,
+      message: 'What is on my calendar on December 31?',
+    }) as {
+      success: boolean;
+      data: { simulated: boolean; events: unknown[]; query: { mode: string } };
+    };
+
+    assert.equal(lookupCount, 0);
+    assert.equal(result.success, true);
+    assert.equal(result.data.simulated, true);
+    assert.equal(result.data.query.mode, 'simulated');
+    assert.deepEqual(result.data.events, []);
+
+    const schedulingInput = tools.validateInput('calendar_scheduling_lookup', {
+      period: 'next_week',
+      timeZone: 'Africa/Nairobi',
+      preferredTime: '10:00',
+    });
+    const schedulingResult = await tools.execute('calendar_scheduling_lookup', {
+      ...schedulingInput,
+      message: 'Can we meet next week at 10am?',
+    }) as {
+      success: boolean;
+      data: {
+        simulated: boolean;
+        query: { mode: string };
+        retrieval: { availabilityStatus: string };
+        candidateSlots: unknown[];
+      };
+    };
+    assert.equal(lookupCount, 0);
+    assert.equal(schedulingResult.success, true);
+    assert.equal(schedulingResult.data.simulated, true);
+    assert.equal(schedulingResult.data.query.mode, 'simulated');
+    assert.equal(schedulingResult.data.retrieval.availabilityStatus, 'completed');
+    assert.ok(schedulingResult.data.candidateSlots.length > 0);
   });
   const tools = registerAppTools(service, {
     listMessages: async () => [],

@@ -41,7 +41,7 @@ The migration command must complete successfully before the updated app can
 read or write business knowledge. Check migration output with
 `docker compose logs migrate`; do not create the tables manually.
 
-Open [http://localhost:3000/dashboard](http://localhost:3000/dashboard). The
+Open [http://localhost:3011/dashboard](http://localhost:3011/dashboard). The
 dashboard uses `VICO_DASHBOARD_TOKEN` from `.env`. Stop the stack with
 `docker compose down`; persistent data remains in Docker volumes. To remove
 that data as well, use `docker compose down --volumes`.
@@ -194,6 +194,27 @@ response. Unanswered questions are aggregated in the knowledge-gap list, with
 email addresses, phone numbers, and long number strings redacted. Adding a fact
 from a gap appends it to the knowledge base and resolves that gap. The
 `0011_business_knowledge` migration must be applied before using this page.
+
+### Website knowledge crawl
+
+The first website-knowledge stage can be run manually after applying the
+database migrations:
+
+```sh
+npm run db:migrate
+npm run website:crawl
+```
+
+The bounded crawler follows `vyqor.co.ke` pages listed in its sitemap and
+internal links, respects `robots.txt`, and prints extracted passages with
+their source page and status. Public-looking facts are stored as Shareable;
+prices, contact details that may be personal, and case-study content are
+marked Needs review. JavaScript-rendered pages use local headless Chrome; set
+`WEBSITE_CHROME_PATH` if the Chrome executable is not on `PATH`.
+
+At this stage, website facts are stored separately and are not yet used in
+assistant replies or editable from the dashboard. Review and reply integration
+are subsequent stages.
 
 The API playground includes a conversation key, defaulting to `test-001`.
 Requests with the same key reuse persisted conversation history and booking

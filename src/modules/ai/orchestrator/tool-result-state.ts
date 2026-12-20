@@ -52,7 +52,10 @@ export function getToolExecutionState(result: ToolResult): ToolExecutionState {
   }
 
   const data = result.data;
-  const resultCount = countRecords(data);
+  const resultCount = result.tool === 'calendar_lookup' &&
+      (!isRecord(data) || !Array.isArray(data.events))
+    ? 0
+    : countRecords(data);
   if (isRecord(data) && isRecord(data.retrieval)) {
     if (data.retrieval.partial === true) {
       const failedResultCount = [

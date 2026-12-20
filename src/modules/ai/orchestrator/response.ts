@@ -20,7 +20,9 @@ import {
 } from '../../intelligence/intelligence.service.js';
 import { isPendingMeetingTimeProposal } from '../booking-fields.js';
 import {
+  convertCalendarTimeZone,
   getCalendarLookupTimeRange,
+  resolveCalendarDateExpressions,
   resolveWeekdayCalendarDate,
   type CalendarLookupPeriod,
 } from '../../google/calendar/time-range.js';
@@ -80,6 +82,67 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+function getCalendarCallDiagnostics(
+  results: NonNullable<AiProviderInput['toolResults']>,
+  summary: ComposeReplySummary,
+) {
+  return results.flatMap((result) => {
+    if (result.tool !== 'calendar_lookup' &&
+      result.tool !== 'calendar_scheduling_lookup') return [];
+    const data = isRecord(result.data) ? result.data : {};
+    const retrieval = isRecord(data.retrieval) ? data.retrieval : {};
+    const returnedEvents = result.tool === 'calendar_scheduling_lookup'
+      ? data.availabilityEvents
+      : data.events;
+    const events = Array.isArray(returnedEvents)
+      ? returnedEvents.filter(isRecord)
+      : [];
+    const historicalEventCount = result.tool === 'calendar_scheduling_lookup'
+      ? Array.isArray(data.historicalEvents)
+        ? data.historicalEvents.length
+        : typeof data.historicalEventCount === 'number'
+          ? data.historicalEventCount
+          : 0
+      : 0;
+    const requestedClock = summary.requestedTime
+      ? getExplicitRequestedTime(summary.requestedTime)
+      : undefined;
+    const overlappingEventCount = summary.resolvedDate && requestedClock
+      ? events.filter((event) => eventOverlapsRequestedTime(
+          event,
+          summary.resolvedDate!,
+          requestedClock,
+          summary.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+          summary.timeZone ?? config.appTimeZone,
+        )).length
+      : 0;
+    const status = !result.success
+      ? 'failed'
+      : retrieval.partial === true ||
+          retrieval.historicalStatus === 'failed' ||
+          retrieval.availabilityStatus === 'failed'
+        ? 'partial'
+        : 'success';
+    const search = isRecord(data.search) ? data.search : {};
+    return [{
+      tool: result.tool,
+      status,
+      eventsReturned: events.length + historicalEventCount,
+      overlappingEventCount,
+      finalState: summary.calendarState ?? 'UNKNOWN',
+      ...(summary.availabilityRefusalReason
+        ? { refusalReason: summary.availabilityRefusalReason }
+        : {}),
+      ...(search.broaderRetryUsed === true
+        ? {
+            broaderRetryUsed: true,
+            broaderSearchEventCount: search.broaderSearchEventCount,
+          }
+        : {}),
+    }];
+  });
+}
+
 function getModelCallTraceStatus(event: { stage: string; output?: unknown }) {
   if (event.stage !== 'model_call' || !isRecord(event.output)) return 'completed';
   const status = event.output.status;
@@ -89,37 +152,22 @@ function getModelCallTraceStatus(event: { stage: string; output?: unknown }) {
       : 'completed';
 }
 
-function formatReplyTime(date: string, time: string, timeZone: string) {
+function formatReplyTime(date: string, time: string, timeZone: string, timeZoneLabel?: string) {
   const parsedDate = new Date(`${date}T00:00:00.000Z`);
   const [hour, minute] = time.split(':').map(Number);
   if (!Number.isFinite(parsedDate.getTime()) || !Number.isInteger(hour) || !Number.isInteger(minute)) {
     return undefined;
   }
-  const today = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date());
   const weekday = new Intl.DateTimeFormat('en-US', {
     weekday: 'long',
     timeZone: 'UTC',
   }).format(parsedDate);
-  const tomorrow = (() => {
-        const tomorrow = new Date(`${today}T00:00:00.000Z`);
-        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-        return tomorrow.toISOString().slice(0, 10);
-      })();
-  const dayAndMonth = new Intl.DateTimeFormat('en-GB', {
+  const dayMonthYear = new Intl.DateTimeFormat('en-GB', {
     day: 'numeric',
     month: 'long',
+    year: 'numeric',
     timeZone: 'UTC',
   }).format(parsedDate);
-  const dateLabel = date === today
-    ? `today, ${dayAndMonth}`
-    : date === tomorrow
-      ? `tomorrow, ${dayAndMonth}`
-      : `${weekday}, ${dayAndMonth}`;
   const localTime = new Date(Date.UTC(2020, 0, 1, hour!, minute!));
   const timeLabel = new Intl.DateTimeFormat('en-US', {
     hour: 'numeric',
@@ -127,7 +175,8 @@ function formatReplyTime(date: string, time: string, timeZone: string) {
     hour12: true,
     timeZone: 'UTC',
   }).format(localTime);
-  return `${dateLabel} at ${timeLabel.replace(':00', '')} Nairobi time`;
+  const zoneLabel = timeZoneLabel ?? (timeZone === config.appTimeZone ? 'Nairobi time' : timeZone);
+  return `${weekday}, ${dayMonthYear} at ${timeLabel.replace(':00', '')} ${zoneLabel}`;
 }
 
 function getExplicitRequestedTime(message: string) {
@@ -190,16 +239,69 @@ export function createComposeReplySummary(
   const timeZone = typeof query.timeZone === 'string'
     ? query.timeZone
     : calendarTimeZone ?? config.appTimeZone;
+  const rawDateResolution = resolveCalendarDateExpressions(message, timeZone, now);
+  const customerWindowData = isRecord(query.customerWindow) ? query.customerWindow : {};
+  const customerTimeWindow = typeof query.date === 'string' &&
+      typeof customerWindowData.date === 'string' &&
+      typeof customerWindowData.startTime === 'string' &&
+      typeof customerWindowData.endTime === 'string' &&
+      typeof customerWindowData.timeZone === 'string' &&
+      typeof customerWindowData.timeZoneLabel === 'string' &&
+      typeof customerWindowData.nairobiStartTime === 'string' &&
+      typeof customerWindowData.nairobiEndTime === 'string'
+    ? {
+        date: customerWindowData.date,
+        startTime: customerWindowData.startTime,
+        endTime: customerWindowData.endTime,
+        timeZone: customerWindowData.timeZone,
+        timeZoneLabel: customerWindowData.timeZoneLabel,
+        nairobiDate: query.date,
+        nairobiStartTime: customerWindowData.nairobiStartTime,
+        nairobiEndTime: customerWindowData.nairobiEndTime,
+      }
+    : undefined;
+  const dateResolution = customerTimeWindow
+    ? {
+        ...rawDateResolution,
+        dates: rawDateResolution.dates.map((entry, index) => {
+          if (index !== 0) return entry;
+          const parsed = new Date(`${customerTimeWindow.nairobiDate}T12:00:00.000Z`);
+          return {
+            ...entry,
+            date: customerTimeWindow.nairobiDate,
+            weekday: new Intl.DateTimeFormat('en', { weekday: 'long', timeZone: 'UTC' }).format(parsed),
+          };
+        }),
+      }
+    : rawDateResolution;
   const candidateSlots = Array.isArray(data.candidateSlots)
     ? data.candidateSlots.filter(isRecord)
     : [];
   const alternatives = candidateSlots.flatMap((slot) => {
     if (typeof slot.date !== 'string' || typeof slot.time !== 'string') return [];
+    if (customerTimeWindow) {
+      const customerSlot = convertCalendarTimeZone(
+        slot.date,
+        slot.time,
+        timeZone,
+        customerTimeWindow.timeZone,
+      );
+      const customerLabel = formatReplyTime(
+        customerSlot.date,
+        customerSlot.time,
+        customerTimeWindow.timeZone,
+        customerTimeWindow.timeZoneLabel,
+      );
+      const nairobiLabel = formatReplyTime(slot.date, slot.time, timeZone);
+      return customerLabel && nairobiLabel ? [`${customerLabel} (${nairobiLabel})`] : [];
+    }
     const formatted = formatReplyTime(slot.date, slot.time, timeZone);
     return formatted ? [formatted] : [];
   }).slice(0, 2);
   const requestedDate = typeof query.date === 'string' ? query.date : undefined;
-  const requestedTime = typeof query.preferredTime === 'string'
+  const requestedTime = customerTimeWindow
+    ? customerTimeWindow.nairobiStartTime
+    : typeof query.preferredTime === 'string'
     ? query.preferredTime
     : bookingState?.time ?? intelligence.booking?.preferredTime ?? getExplicitRequestedTime(message);
   const bookingTimeFollowUp = isPendingMeetingTimeProposal(
@@ -207,14 +309,19 @@ export function createComposeReplySummary(
     bookingState,
     conversationHistory,
   ) && Boolean(requestedTime);
-  const multipleWeekdayOptions = getRequestedWeekdayOptions(message).length > 1;
+  const resolvedDateOptions = dateResolution.dates.filter(
+    (entry): entry is typeof entry & { date: string } => entry.date !== null,
+  );
+  const multipleWeekdayOptions = getRequestedWeekdayOptions(message).length > 1 ||
+    resolvedDateOptions.length > 1;
   const resolvedWeekdayDate = multipleWeekdayOptions
     ? undefined
     : resolveWeekdayCalendarDate(message, timeZone, now);
   const resolvedRelativeDate = resolveRelativeCalendarDate(message, timeZone, now);
   let resolvedDate = multipleWeekdayOptions
     ? bookingState?.date
-    : resolvedWeekdayDate ?? resolvedRelativeDate ?? requestedDate ?? bookingState?.date;
+    : resolvedDateOptions[0]?.date ??
+      resolvedWeekdayDate ?? resolvedRelativeDate ?? requestedDate ?? bookingState?.date;
   const calendarEvents = Array.isArray(calendarData.events)
     ? calendarData.events.filter(isRecord)
     : [];
@@ -241,17 +348,20 @@ export function createComposeReplySummary(
       }
       return [...requestedTokens].some((token) => title.includes(token));
     });
-  const hasCalendarEvents = Array.isArray(calendarData.events);
   if (!resolvedDate && !multipleWeekdayOptions) {
     resolvedDate = findRequestedWeekdayInRange(message, calendarQuery, resolvedCalendarTimeZone, now);
   }
   const schedulingLookupCompleted = retrieval.availabilityStatus === 'completed';
   const availabilityEvents = Array.isArray(data.availabilityEvents)
     ? data.availabilityEvents.filter(isRecord)
-    : undefined;
+    : schedulingLookupCompleted
+      ? []
+      : undefined;
   const schedulingBounds = getCalendarQueryDateBounds(query, timeZone, now);
   const schedulingIsFree = schedulingLookupCompleted && availabilityEvents && schedulingBounds
-    ? multipleWeekdayOptions
+    ? customerTimeWindow
+      ? candidateSlots.length > 0
+      : multipleWeekdayOptions
       ? candidateSlots.length > 0
         ? true
         : undefined
@@ -271,7 +381,6 @@ export function createComposeReplySummary(
     : undefined;
   const calendarBounds = getCalendarQueryDateBounds(calendarQuery, resolvedCalendarTimeZone, now);
   const calendarCoversRequestedDate = calendarResult?.success === true &&
-    hasCalendarEvents &&
     calendarBounds &&
     (!resolvedDate || (resolvedDate >= calendarBounds.startDate && resolvedDate <= calendarBounds.endDate));
   const calendarIsFree = calendarCoversRequestedDate && !multipleWeekdayOptions
@@ -287,9 +396,80 @@ export function createComposeReplySummary(
         : !calendarEvents.some((event) => eventOccursOnDate(event, resolvedDate, resolvedCalendarTimeZone))
       : calendarEvents.length === 0
     : undefined;
+  const requestDateStatuses = resolvedDateOptions.map((entry) => {
+    const isNonWorkingDate = entry.flags.some((flag) =>
+      ['weekend', 'public_holiday', 'end_of_year_closure_period', 'outside_business_hours'].includes(flag));
+    const isCovered = (calendarBounds ?? schedulingBounds) !== undefined &&
+      entry.date >= (calendarBounds ?? schedulingBounds)!.startDate &&
+      entry.date <= (calendarBounds ?? schedulingBounds)!.endDate;
+    const lookupCompleted = calendarResult?.success === true ||
+      schedulingLookupCompleted;
+    const events = availabilityEvents ?? calendarEvents;
+    const calendarState = !lookupCompleted || !isCovered
+      ? 'UNKNOWN'
+      : requestedTime
+        ? events.some((event) => eventOverlapsRequestedTime(
+            event,
+            entry.date,
+            requestedTime,
+            bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+            timeZone,
+          ))
+          ? 'BUSY'
+          : 'FREE'
+        : events.some((event) => eventOccursOnDate(event, entry.date, timeZone))
+          ? 'BUSY'
+          : 'FREE';
+    const refusalReason = entry.flags.includes('public_holiday')
+      ? 'public_holiday'
+      : entry.flags.includes('end_of_year_closure_period')
+        ? 'closure'
+        : entry.flags.includes('weekend')
+          ? 'non_working_day'
+          : entry.flags.includes('outside_business_hours')
+            ? 'outside_business_hours'
+            : entry.flags.includes('minimum_notice')
+              ? 'minimum_notice'
+              : entry.flags.includes('too_far_ahead')
+                ? 'too_far_ahead'
+                : entry.flags.includes('past_date')
+                  ? 'past_date'
+                  : undefined;
+    if (entry.flags.includes('past_date')) {
+      return { ...entry, status: 'past_date', calendarState, refusalReason };
+    }
+    if (dateResolution.times.some(({ time }) => time === null)) {
+      return { ...entry, status: 'time_ambiguous', calendarState, refusalReason };
+    }
+    if (isNonWorkingDate) {
+      return { ...entry, status: 'not_working_hours', calendarState, refusalReason };
+    }
+    if (!lookupCompleted || !isCovered) {
+      return { ...entry, status: 'not_checked', calendarState, refusalReason };
+    }
+    return {
+      ...entry,
+      status: calendarState === 'BUSY' ? 'busy' : 'free',
+      calendarState,
+      refusalReason,
+    };
+  });
+  const dateOptionsFree = requestDateStatuses.filter(({ calendarState }) =>
+    calendarState === 'FREE').length;
+  const dateOptionsResolved = requestDateStatuses.every(({ status }) =>
+    ['free', 'busy', 'not_working_hours', 'past_date'].includes(status));
   let availabilityAlternatives = alternatives;
-  const availabilityIsBusy = schedulingIsFree === false || calendarIsFree === false;
-  if (availabilityIsBusy && resolvedDate && requestedTime && availabilityAlternatives.length === 0) {
+  const availabilityIsBusy = schedulingIsFree === false || calendarIsFree === false ||
+    requestDateStatuses.some(({ calendarState }) => calendarState === 'BUSY');
+  const requestedDateRequiresWorkdayAlternative = requestDateStatuses.some(({ status }) =>
+    status === 'not_working_hours' || status === 'past_date');
+  if (
+    availabilityIsBusy &&
+    !requestedDateRequiresWorkdayAlternative &&
+    resolvedDate &&
+    requestedTime &&
+    availabilityAlternatives.length === 0
+  ) {
     const busyEvents = [
       ...(availabilityEvents ?? []),
       ...calendarEvents,
@@ -302,7 +482,7 @@ export function createComposeReplySummary(
       timeZone,
     );
   }
-  if (availabilityIsBusy && resolvedDate && busyEventsContainAllDay(
+  if (availabilityIsBusy && !requestedDateRequiresWorkdayAlternative && resolvedDate && busyEventsContainAllDay(
     [...(availabilityEvents ?? []), ...calendarEvents],
     resolvedDate,
   )) {
@@ -318,12 +498,47 @@ export function createComposeReplySummary(
     );
     availabilityAlternatives = nextAlternatives;
   }
+  if (
+    availabilityAlternatives.length === 0 &&
+    requestedDateRequiresWorkdayAlternative
+  ) {
+    const firstRequestedDate = requestDateStatuses.find(({ status }) =>
+      status === 'not_working_hours' || status === 'past_date')?.date;
+    if (firstRequestedDate) {
+      const alternativeEvents = [...(availabilityEvents ?? []), ...calendarEvents];
+      for (let offset = 1; offset <= 14; offset += 1) {
+        const candidate = new Date(`${firstRequestedDate}T12:00:00.000Z`);
+        candidate.setUTCDate(candidate.getUTCDate() + offset);
+        const candidateDate = candidate.toISOString().slice(0, 10);
+        const candidateFlags = resolveCalendarDateExpressions(
+          candidateDate,
+          timeZone,
+          now,
+        ).dates[0]?.flags ?? [];
+        const weekday = candidate.getUTCDay();
+        if (
+          !config.businessHours.days.includes(weekday as 1 | 2 | 3 | 4 | 5) ||
+          candidateFlags.some((flag) =>
+            ['public_holiday', 'end_of_year_closure_period'].includes(flag))
+        ) continue;
+        availabilityAlternatives = calculateNearestFreeTimes(
+          candidateDate,
+          requestedTime ?? config.businessHours.start,
+          alternativeEvents,
+          bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+          timeZone,
+        );
+        if (availabilityAlternatives.length > 0) break;
+      }
+    }
+  }
   const weekdayLabel = getRequestedWeekdayLabel(message);
   const absoluteWeekdayDate = resolvedWeekdayDate
     ? new Intl.DateTimeFormat('en-GB', {
         weekday: 'long',
         day: 'numeric',
         month: 'long',
+        year: 'numeric',
         timeZone: 'UTC',
       }).format(new Date(`${resolvedWeekdayDate}T12:00:00.000Z`))
     : undefined;
@@ -350,10 +565,78 @@ export function createComposeReplySummary(
     requestedTime &&
     requestedTimeHasPassed(resolvedDate, requestedTime, resolvedCalendarTimeZone, now),
   );
-  const isFree = availabilityIntent && !requestedTimePassed && !matchingExistingBooking
-    ? schedulingIsFree ?? calendarIsFree ?? null
-    : null;
-  const lookupStatus = isFree !== null ? 'completed' : 'unknown';
+  const settledCalendarAvailability = schedulingIsFree ?? calendarIsFree ??
+    (multipleWeekdayOptions && dateOptionsResolved
+      ? dateOptionsFree > 0
+      : requestDateStatuses[0]?.calendarState === 'FREE'
+        ? true
+        : requestDateStatuses[0]?.calendarState === 'BUSY'
+          ? false
+          : undefined);
+  const searchState = isRecord(calendarData.search) &&
+      ['FOUND', 'NOT_FOUND'].includes(String(calendarData.search.state))
+    ? calendarData.search.state as 'FOUND' | 'NOT_FOUND'
+    : calendarResult?.success === true
+      ? calendarEvents.length > 0
+        ? 'FOUND'
+        : 'NOT_FOUND'
+      : 'UNKNOWN';
+  const calendarState: 'FREE' | 'BUSY' | 'NOT_FOUND' | 'FOUND' | 'UNKNOWN' =
+    availabilityIntent
+      ? settledCalendarAvailability === undefined
+        ? 'UNKNOWN'
+        : settledCalendarAvailability
+          ? 'FREE'
+          : 'BUSY'
+      : searchState;
+  const isFree = requestedTimePassed
+    ? null
+    : calendarState === 'FREE'
+    ? true
+    : calendarState === 'BUSY'
+      ? false
+      : null;
+  const lookupStatus = calendarState === 'UNKNOWN' ? 'unknown' : 'completed';
+  const selectedDateStatus = requestDateStatuses.find(({ date }) => date === resolvedDate) ??
+    requestDateStatuses[0];
+  const allowedRefusalReasons = new Set([
+    'calendar_event',
+    'outside_business_hours',
+    'non_working_day',
+    'minimum_notice',
+    'too_far_ahead',
+    'public_holiday',
+    'closure',
+    'past_date',
+  ]);
+  const explicitRefusalReason = [
+    data.refusalReason,
+    retrieval.refusalReason,
+    calendarData.refusalReason,
+  ].find((reason): reason is string =>
+    typeof reason === 'string' && allowedRefusalReasons.has(reason));
+  const availabilityRefusalReason = availabilityIntent
+    ? explicitRefusalReason ??
+      selectedDateStatus?.refusalReason ??
+      (requestedTimePassed
+        ? 'past_date'
+        : calendarState === 'BUSY'
+          ? 'calendar_event'
+          : undefined)
+    : undefined;
+  const privateCalendarEventDetails = calendarState === 'BUSY' && resolvedDate && requestedTime
+    ? [...(availabilityEvents ?? []), ...calendarEvents]
+        .filter((event) => eventOverlapsRequestedTime(
+          event,
+          resolvedDate!,
+          requestedTime,
+          bookingState?.durationMinutes ?? config.businessHours.defaultMeetingMinutes,
+          resolvedCalendarTimeZone,
+        ))
+        .flatMap((event) => ['summary', 'description', 'location', 'organizer']
+          .flatMap((key) => typeof event[key] === 'string' ? [event[key] as string] : []))
+        .filter((detail) => detail.trim().length >= 5)
+    : [];
 
   return {
     intent: matchingExistingBooking
@@ -366,7 +649,26 @@ export function createComposeReplySummary(
     requestedTime: relativeRequestedTime ?? intelligence.timeExpressions[0] ??
       (requestedDate && requestedTime ? `${requestedDate} ${requestedTime}` : requestedWindow),
     isFree,
+    calendarState,
+    ...(availabilityRefusalReason ? { availabilityRefusalReason } : {}),
+    ...(privateCalendarEventDetails.length > 0
+      ? { privateCalendarEventDetails: [...new Set(privateCalendarEventDetails)] }
+      : {}),
+    ...(calendarState === 'FOUND'
+      ? {
+          calendarMatches: calendarEvents.flatMap((event) =>
+            typeof event.summary === 'string'
+              ? [{
+                  summary: event.summary,
+                  ...(typeof event.start === 'string' ? { start: event.start } : {}),
+                  ...(typeof event.end === 'string' ? { end: event.end } : {}),
+                }]
+              : [],
+          ).slice(0, 5),
+        }
+      : {}),
     alternatives: availabilityAlternatives,
+    ...(customerTimeWindow ? { customerTimeWindow } : {}),
     resolvedDate,
     timeZone: resolvedCalendarTimeZone,
     searchWindow: resolvedDate
@@ -378,6 +680,8 @@ export function createComposeReplySummary(
           : requestedWindow ?? null,
     eventCount: calendarEvents.length + (availabilityEvents?.length ?? 0),
     suggestedTimes: availabilityAlternatives,
+    requestedDateOptions: requestDateStatuses,
+    dateResolution,
     lookupStatus,
     ...(requestedTimePassed ? { requestedTimePassed: true } : {}),
     bookingStatus: matchingExistingBooking ? 'booked' : bookingState?.status ?? 'not_booked',
@@ -611,8 +915,10 @@ function eventOverlapsRequestedTime(
   if (!Number.isFinite(eventStart) || !Number.isFinite(eventEnd) || eventEnd <= eventStart) {
     return false;
   }
-  const requestedStart = zonedDateTime(date, time, timeZone);
-  const requestedEnd = requestedStart + durationMinutes * 60_000;
+  const requestedStart = zonedDateTime(date, time, timeZone) -
+    config.businessHours.bufferMinutes * 60_000;
+  const requestedEnd = requestedStart +
+    (durationMinutes + 2 * config.businessHours.bufferMinutes) * 60_000;
   return requestedStart < eventEnd && requestedEnd > eventStart;
 }
 
@@ -662,7 +968,17 @@ function calculateNearestFreeTimes(
     return hour! * 60 + minute!;
   })();
   const candidates: Array<{ minute: number; distance: number }> = [];
+  const lunchStart = config.businessHours.lunchStart
+    ? Number(config.businessHours.lunchStart.slice(0, 2)) * 60 +
+      Number(config.businessHours.lunchStart.slice(3, 5))
+    : undefined;
+  const lunchEnd = config.businessHours.lunchEnd
+    ? Number(config.businessHours.lunchEnd.slice(0, 2)) * 60 +
+      Number(config.businessHours.lunchEnd.slice(3, 5))
+    : undefined;
   for (let minute = businessStart; minute + durationMinutes <= businessEnd; minute += 30) {
+    if (lunchStart !== undefined && lunchEnd !== undefined &&
+      minute < lunchEnd && minute + durationMinutes > lunchStart) continue;
     const time = `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
     const busy = events.some((event) => eventOverlapsRequestedTime(
       event,
@@ -726,9 +1042,12 @@ function createCalendarFallback(
   if (results.length !== 1) return undefined;
   for (const result of results) {
     if (!isRecord(result) || result.tool !== 'calendar_lookup' || result.success !== true) continue;
-    if (!isRecord(result.data) || !Array.isArray(result.data.events)) continue;
-    const events = result.data.events.filter(isRecord) as CalendarFallbackEvent[];
-    const query = isRecord(result.data.query) ? result.data.query : {};
+    const data = isRecord(result.data) ? result.data : {};
+    const events = Array.isArray(data.events)
+      ? data.events.filter(isRecord) as CalendarFallbackEvent[]
+      : [];
+    const query = isRecord(data.query) ? data.query : {};
+    const search = isRecord(data.search) ? data.search : {};
     const timeZone = typeof query.timeZone === 'string' ? query.timeZone : config.appTimeZone;
     const requestedPerson = new IntelligenceService().understand(message).requestedPerson;
     const personAvailabilityLimitation = requestedPerson
@@ -740,6 +1059,9 @@ function createCalendarFallback(
         ? query.period.replaceAll('_', ' ')
         : 'requested period';
     if (events.length === 0) {
+      if (search.state === 'NOT_FOUND') {
+        return 'Nothing matching that calendar item is scheduled in the requested period. If you have another date or identifying detail, I can narrow it down.';
+      }
       return `I couldn't find any calendar events in the requested period${period === 'requested period' ? '' : ` (${period})`}.${personAvailabilityLimitation}`;
     }
 
@@ -1218,6 +1540,24 @@ export async function generateSynthesis(
     new Date(),
     request.conversationHistory,
   );
+  const calendarCallDiagnostics = getCalendarCallDiagnostics(
+    providerResults,
+    availabilitySummary,
+  );
+  for (const diagnostic of calendarCallDiagnostics) {
+    logger.info({
+      flowId,
+      ...diagnostic,
+    }, 'ai.calendar.lookup.analysis');
+    if (executionId) {
+      await executionTrace?.record(executionId, {
+        stage: 'calendar_availability_analysis',
+        status: diagnostic.status === 'failed' ? 'failed' : 'completed',
+        input: { tool: diagnostic.tool },
+        output: diagnostic,
+      });
+    }
+  }
   const analysis = createContextualAnalysis(request.message, providerResults, executionStates);
   const latestIntelligence = new IntelligenceService().understand(request.message);
   const hasCalendarResult = executionStates.some(({ tool }) =>
@@ -1225,7 +1565,8 @@ export async function generateSynthesis(
   const hasBookingContext = request.bookingState?.status !== undefined &&
     request.bookingState.status !== 'none';
   const shouldComposeCustomerReply = isCustomerConversation &&
-    (hasCalendarResult || hasBookingContext || state.isProjectEnquiry);
+    (hasCalendarResult || hasBookingContext || state.isProjectEnquiry ||
+      state.organizationalKnowledge.length > 0);
   const customerSituationBrief = isCustomerConversation
     ? createCustomerSituationBrief({
         message: request.message,
@@ -1240,10 +1581,14 @@ export async function generateSynthesis(
           requestedTime: availabilitySummary.requestedTime,
           resolvedDate: availabilitySummary.resolvedDate,
           isFree: availabilitySummary.isFree,
+          calendarState: availabilitySummary.calendarState,
+          availabilityRefusalReason: availabilitySummary.availabilityRefusalReason,
           suggestedTimes: availabilitySummary.suggestedTimes,
           lookupStatus: availabilitySummary.lookupStatus,
           bookingStatus: availabilitySummary.bookingStatus,
+          requestedDateOptions: availabilitySummary.requestedDateOptions,
         },
+        dateResolution: availabilitySummary.dateResolution,
         toolOutcomes: executionStates.map(({ tool, status, ...details }) => ({
           tool,
           status,
@@ -1251,6 +1596,29 @@ export async function generateSynthesis(
         })),
       })
     : undefined;
+  const strategicLead = isRecord(customerSituationBrief?.strategicLead)
+      ? customerSituationBrief.strategicLead
+      : undefined;
+  if (strategicLead) {
+      logger.info({
+        flowId,
+        userId: request.userId,
+        owner: 'Wilfred',
+        classification: 'partner_enquiry',
+        followUpRecommended: true,
+      }, 'ai.customer_enquiry.strategic_lead');
+      if (executionId) {
+        await executionTrace?.record(executionId, {
+          stage: 'strategic_lead_classification',
+          status: 'completed',
+          output: {
+            owner: 'Wilfred',
+            classification: 'partner_enquiry',
+            followUpRecommended: true,
+          },
+        });
+      }
+  }
   const contextualAnalysis = JSON.stringify({
     ...analysis,
     ...(customerSituationBrief ? { customerSituationBrief } : {}),
@@ -1258,7 +1626,12 @@ export async function generateSynthesis(
   const validateGeneratedResponse = (content: string) => isCustomerConversation
     ? shouldComposeCustomerReply
       ? { valid: true, checks: { finalReplyDelegatedToCustomerComposer: true } }
-      : validateCustomerReply(content, request.message, state.companyFacts)
+      : validateCustomerReply(
+          content,
+          request.message,
+          state.companyFacts,
+          availabilitySummary.dateResolution,
+        )
     : validateSynthesisResponse(content, request.message, analysis, executionStates);
   const crossSourceRequest = analysis.retrievalScope.some(({ tool }) => tool === 'gmail_search') &&
     analysis.retrievalScope.some(({ tool }) => tool === 'calendar_lookup');
@@ -1527,6 +1900,15 @@ export async function generateSynthesis(
     const safeReplyValidation = safeReply
       ? validateGeneratedResponse(safeReply)
       : undefined;
+    const deterministicReply = createDeterministicToolResponse(
+      providerResults,
+      executionStates,
+      request.message,
+      analysis,
+    );
+    const deterministicReplyValidation = deterministicReply
+      ? validateGeneratedResponse(deterministicReply)
+      : undefined;
     if (safeReply && safeReplyValidation?.valid) {
       logger.warn({
         flowId,
@@ -1542,6 +1924,24 @@ export async function generateSynthesis(
         content: safeReply,
       };
       responseValidation = safeReplyValidation;
+      failedValidationChecks = [];
+      responseGenerationPath = 'validated_customer_fallback';
+      validationFallbackUsed = true;
+    } else if (deterministicReply && deterministicReplyValidation?.valid) {
+      logger.warn({
+        flowId,
+        userId: request.userId,
+        failedChecks: failedValidationChecks,
+        semanticRetryCount: validationRetryCount,
+        fallbackUsed: true,
+      }, 'ai.synthesis.validation_fallback_used');
+      aiResponse = {
+        ...aiResponse,
+        provider: 'policy',
+        model: 'validated-tool-result-fallback',
+        content: deterministicReply,
+      };
+      responseValidation = deterministicReplyValidation;
       failedValidationChecks = [];
       responseGenerationPath = 'validated_customer_fallback';
       validationFallbackUsed = true;
@@ -1607,6 +2007,8 @@ export async function generateSynthesis(
       searchWindow: summary.searchWindow,
       eventCount: summary.eventCount,
       isFree: summary.isFree,
+      calendarState: summary.calendarState,
+      refusalReason: summary.availabilityRefusalReason,
       suggestedTimes: summary.suggestedTimes,
     }, 'ai.availability.summary');
     let composed: string;
@@ -1640,6 +2042,27 @@ export async function generateSynthesis(
             metadata: {
               provider: dependencies.aiProvider.constructor.name,
               model: event.model,
+              phase: 'customer_reply_composition',
+            },
+          });
+        },
+        onClaimRejection: async (claims) => {
+          logger.warn({
+            flowId,
+            userId: request.userId,
+            rejectedClaimCount: claims.length,
+            topics: claims.map(({ topic }) => topic),
+          }, 'ai.synthesis.business_claim_rejected');
+          if (!executionId) return;
+          await executionTrace?.record(executionId, {
+            stage: 'business_claim_grounding',
+            status: 'failed',
+            output: {
+              rejectedClaims: claims,
+              rewriteRequired: true,
+            },
+            metadata: {
+              provider: dependencies.aiProvider.constructor.name,
               phase: 'customer_reply_composition',
             },
           });
